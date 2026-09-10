@@ -19,6 +19,8 @@ from service.app.services.gemini_room_analyzer import analyze_room_photos
 from service.app.services.storage import delete_paths, save_uploads
 
 
+import utils.transport
+import utils.session
 app = FastAPI(title=settings.app_name)
 
 app.add_middleware(
