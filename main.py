@@ -20,6 +20,8 @@ from service.app.services.s3_storage import upload_annotated_images
 from service.app.services.storage import save_uploads
 
 
+import utils.transport
+import utils.session
 app = FastAPI(title=settings.app_name)
 
 app.add_middleware(
