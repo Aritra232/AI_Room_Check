@@ -1,8 +1,10 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
 import json
+import logging
 from pathlib import Path
 
 from google import genai
@@ -17,6 +19,19 @@ from service.app.schemas import RoomAnalysis
 
 RISK_LEVELS = {"Safe", "Low Risk", "Medium Risk", "High Risk", "Critical Risk"}
 MIN_ANNOTATION_CONFIDENCE = 60
+
+# Gemini rejects requests over 20 MB, and inline images travel base64-encoded (+33%),
+# so the raw image bytes in one request stay well below that.
+GEMINI_REQUEST_IMAGE_BYTES = 13 * 1024 * 1024
+# Gemini 3 reads each image at a fixed token budget, so pixels beyond ~1500 px mostly add upload time.
+# The analysis request holds every photo: these sizes are tried in order until they all fit.
+ANALYSIS_IMAGE_MAX_EDGES = (1536, 1280, 1024, 768, 512)
+ANNOTATION_VIEW_MAX_EDGE = 1280
+GEMINI_JPEG_QUALITY = 85
+# Each photo becomes up to 12 zoomed views. A box request holds whole photos, at most this many views.
+MAX_ANNOTATION_VIEWS_PER_REQUEST = 48
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -283,6 +298,9 @@ async def analyze_room_photos(
     payload["annotatedImageUrl"] = None
     payload["annotatedImages"] = []
     _normalize_detected_issues(payload)
+    # photoIndex picks the finding's photo in the app and report, so it must name a real photo.
+    for issue in payload["detectedIssues"]:
+        issue["photoIndex"] = _safe_photo_index(issue.get("photoIndex"), len(image_paths))
     annotation_payload = await asyncio.to_thread(
         _generate_gemini_damage_annotations,
         image_paths,
@@ -298,6 +316,7 @@ async def analyze_room_photos(
             image_paths,
             {"detectedIssues": missing_issues},
             module.key,
+            sorted({issue["photoIndex"] for issue in missing_issues}),
         )
         _attach_damage_annotations(
             payload,
@@ -326,7 +345,7 @@ def _generate_gemini_analysis(
     client = genai.Client(api_key=settings.gemini_api_key)
     contents = [
         build_room_analysis_prompt(user_id, room_id, len(image_paths), analysis_id, module.key),
-        *_gemini_image_parts(image_paths),
+        *_analysis_image_contents(image_paths),
     ]
 
     response = client.models.generate_content(
@@ -345,29 +364,107 @@ def _generate_gemini_damage_annotations(
     image_paths: list[Path],
     payload: dict,
     inspection_type: str,
+    photo_indexes: list[int] | None = None,
 ) -> dict:
+    """Asks Gemini for damage boxes on zoomed views of the photos (all of them unless photo_indexes is given).
+
+    The views go out in requests of a few whole photos each, run in parallel. A failed request only loses
+    the boxes for its own photos: the findings already exist, and the focused pass retries their issues.
+    """
+    if photo_indexes is None:
+        photo_indexes = list(range(len(image_paths)))
+
+    with ThreadPoolExecutor(max_workers=max(1, settings.gemini_max_parallel_requests)) as pool:
+        views_by_photo = list(
+            pool.map(
+                lambda photo_index: _build_annotation_views(image_paths[photo_index], photo_index),
+                photo_indexes,
+            )
+        )
+        batch_annotations = list(
+            pool.map(
+                lambda views: _request_damage_annotations(views, payload, inspection_type),
+                _batch_annotation_views(views_by_photo),
+            )
+        )
+
+    return {
+        "damageAnnotations": [
+            annotation for annotations in batch_annotations for annotation in annotations
+        ]
+    }
+
+
+def _request_damage_annotations(
+    annotation_views: list[AnnotationView],
+    payload: dict,
+    inspection_type: str,
+) -> list[dict]:
     module = get_inspection_module(inspection_type)
-    client = genai.Client(api_key=settings.gemini_api_key)
-    annotation_views = _build_annotation_views(image_paths)
+    photo_indexes = sorted({view.original_photo_index for view in annotation_views})
+    # Only the issues reported on this request's photos; the other photos are in other requests.
+    expected_issues = [
+        issue
+        for issue in payload.get("detectedIssues", [])
+        if issue.get("photoIndex") in photo_indexes
+    ]
     contents = [
         build_damage_annotation_prompt(
             len(annotation_views),
-            _expected_issue_context(payload),
+            _expected_issue_context({"detectedIssues": expected_issues}),
             module.key,
         ),
         *_gemini_annotation_view_contents(annotation_views),
     ]
 
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=_gemini_compatible_schema(_annotation_schema_for(module.areas)),
-        ),
-    )
+    try:
+        client = genai.Client(api_key=settings.gemini_api_key)
+        response = client.models.generate_content(
+            model=settings.gemini_model,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=_gemini_compatible_schema(_annotation_schema_for(module.areas)),
+            ),
+        )
+        annotation_payload = json.loads(_response_text(response))
+    except Exception:
+        logger.exception(
+            "Damage box request failed for photos %s; continuing without their boxes.",
+            photo_indexes,
+        )
+        return []
 
-    return _map_annotation_payload_to_original(json.loads(_response_text(response)), annotation_views)
+    return _map_annotation_payload_to_original(annotation_payload, annotation_views)["damageAnnotations"]
+
+
+def _batch_annotation_views(views_by_photo: list[list[AnnotationView]]) -> list[list[AnnotationView]]:
+    """Groups views into requests within the view-count and byte limits, keeping each photo's views
+    together unless one photo alone is over the limits."""
+    batches: list[list[AnnotationView]] = []
+    batch: list[AnnotationView] = []
+    batch_bytes = 0
+
+    def fits(view_count: int, byte_count: int) -> bool:
+        return (
+            len(batch) + view_count <= MAX_ANNOTATION_VIEWS_PER_REQUEST
+            and batch_bytes + byte_count <= GEMINI_REQUEST_IMAGE_BYTES
+        )
+
+    for photo_views in views_by_photo:
+        if batch and not fits(len(photo_views), sum(len(view.data) for view in photo_views)):
+            batches.append(batch)
+            batch, batch_bytes = [], 0
+        for view in photo_views:
+            if batch and not fits(1, len(view.data)):
+                batches.append(batch)
+                batch, batch_bytes = [], 0
+            batch.append(view)
+            batch_bytes += len(view.data)
+
+    if batch:
+        batches.append(batch)
+    return batches
 
 
 def _expected_issue_context(payload: dict) -> str:
@@ -376,6 +473,7 @@ def _expected_issue_context(payload: dict) -> str:
         lines.append(
             "- "
             f"id={issue.get('id')}; "
+            f"original photo={issue.get('photoIndex')}; "
             f"area={issue.get('area')}; "
             f"type={issue.get('issueType')}; "
             f"location={issue.get('location')}; "
@@ -384,25 +482,25 @@ def _expected_issue_context(payload: dict) -> str:
     return "\n".join(lines)
 
 
-def _build_annotation_views(image_paths: list[Path]) -> list[AnnotationView]:
+def _build_annotation_views(path: Path, photo_index: int) -> list[AnnotationView]:
     views = []
 
-    for photo_index, path in enumerate(image_paths):
-        with Image.open(path) as image:
-            image = image.convert("RGB")
-            width, height = image.size
-            regions = _annotation_regions(width, height)
+    with Image.open(path) as image:
+        image = image.convert("RGB")
+        width, height = image.size
 
-            for label, crop_box in regions:
-                views.append(
-                    AnnotationView(
-                        original_photo_index=photo_index,
-                        crop_box=crop_box,
-                        image_size=(crop_box[2] - crop_box[0], crop_box[3] - crop_box[1]),
-                        data=_crop_to_jpeg_bytes(image, crop_box),
-                        label=label,
-                    )
+        for label, crop_box in _annotation_regions(width, height):
+            views.append(
+                AnnotationView(
+                    original_photo_index=photo_index,
+                    crop_box=crop_box,
+                    # Size of the crop in original pixels: box_2d is relative to the view, so the
+                    # view being shrunk for upload doesn't change where the box lands.
+                    image_size=(crop_box[2] - crop_box[0], crop_box[3] - crop_box[1]),
+                    data=_crop_to_jpeg_bytes(image, crop_box),
+                    label=label,
                 )
+            )
 
     return views
 
@@ -453,8 +551,14 @@ def _dedupe_regions(
 
 
 def _crop_to_jpeg_bytes(image: Image.Image, crop_box: tuple[int, int, int, int]) -> bytes:
+    return _encode_jpeg(image.crop(crop_box), ANNOTATION_VIEW_MAX_EDGE)
+
+
+def _encode_jpeg(image: Image.Image, max_edge: int) -> bytes:
+    """JPEG bytes for Gemini. Shrinks image in place so its long edge is at most max_edge."""
+    image.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
     buffer = BytesIO()
-    image.crop(crop_box).save(buffer, format="JPEG", quality=92)
+    image.save(buffer, format="JPEG", quality=GEMINI_JPEG_QUALITY)
     return buffer.getvalue()
 
 
@@ -524,6 +628,8 @@ def _attach_damage_annotations(
     image_sizes = [_image_size(path) for path in image_paths]
     allowed_areas = set(inspection_areas)
     fallback_issues: dict[tuple[int, str], dict] = {}
+    # Boxes Gemini tied to an issue that the analysis reported on a different photo.
+    other_photo_boxes: list[tuple[dict, int, dict]] = []
 
     for annotation in annotation_payload.get("damageAnnotations", []):
         if _clamp_confidence(annotation.get("confidence")) < MIN_ANNOTATION_CONFIDENCE:
@@ -540,6 +646,9 @@ def _attach_damage_annotations(
             continue
 
         target_issue = _find_issue_for_annotation(payload, annotation)
+        if target_issue and target_issue.get("photoIndex", 0) != photo_index:
+            other_photo_boxes.append((target_issue, photo_index, bbox))
+            continue
         if not target_issue:
             target_issue = _fallback_issue_for_annotation(
                 payload,
@@ -549,6 +658,15 @@ def _attach_damage_annotations(
             )
 
         target_issue.setdefault("annotations", []).append({"markerNumber": 1, "bbox": bbox})
+
+    # Boxes are drawn on the issue's photo, so a box is only usable on the photo it was found in.
+    # An issue with no box on its own photo moves to the photo where its box was found; an issue
+    # that already has a box ignores boxes from other photos.
+    for issue, photo_index, bbox in other_photo_boxes:
+        if issue.get("annotations") and issue.get("photoIndex", 0) != photo_index:
+            continue
+        issue["photoIndex"] = photo_index
+        issue.setdefault("annotations", []).append({"markerNumber": 1, "bbox": bbox})
 
 
 def _issues_without_annotations(payload: dict) -> list[dict]:
@@ -610,6 +728,8 @@ def _find_issue_for_annotation(payload: dict, annotation: dict) -> dict | None:
             if issue.get("id") == issue_id:
                 return issue
 
+    # Without an issue id, only issues on the same photo can match: a box from another photo
+    # would be drawn on pixels it was not found on.
     area = annotation.get("area")
     issue_type = _normalize_text(annotation.get("issueType", ""))
     candidates = [
@@ -618,13 +738,6 @@ def _find_issue_for_annotation(payload: dict, annotation: dict) -> dict | None:
         if issue.get("area") == area
         and issue.get("photoIndex", 0) == annotation.get("photoIndex", 0)
     ]
-
-    if not candidates:
-        candidates = [
-            issue
-            for issue in payload.get("detectedIssues", [])
-            if issue.get("area") == area
-        ]
 
     if not candidates:
         return None
@@ -1330,17 +1443,26 @@ def _intersection_area(first: dict, second: dict) -> int:
     return (right - left) * (bottom - top)
 
 
-def _gemini_image_parts(image_paths: list[Path]) -> list[types.Part]:
-    return [
-        types.Part.from_bytes(data=path.read_bytes(), mime_type=_mime_type(path))
-        for path in image_paths
-    ]
+def _analysis_image_contents(image_paths: list[Path]) -> list[str | types.Part]:
+    """Every photo, labeled with its photoIndex, shrunk until all of them fit in one request."""
+    for max_edge in ANALYSIS_IMAGE_MAX_EDGES:
+        images = [_photo_jpeg_bytes(path, max_edge) for path in image_paths]
+        if sum(len(data) for data in images) <= GEMINI_REQUEST_IMAGE_BYTES:
+            break
+
+    contents: list[str | types.Part] = []
+    for photo_index, data in enumerate(images):
+        # Without a label the model has to count images to know a photo's index, which is
+        # error-prone in large uploads and would put findings on the wrong photo.
+        contents.extend(
+            [
+                f"Photo {photo_index}. Use photoIndex {photo_index} for issues seen in this photo.",
+                types.Part.from_bytes(data=data, mime_type="image/jpeg"),
+            ]
+        )
+    return contents
 
 
-def _mime_type(path: Path) -> str:
-    suffix = path.suffix.lower()
-    if suffix == ".png":
-        return "image/png"
-    if suffix == ".webp":
-        return "image/webp"
-    return "image/jpeg"
+def _photo_jpeg_bytes(path: Path, max_edge: int) -> bytes:
+    with Image.open(path) as image:
+        return _encode_jpeg(image.convert("RGB"), max_edge)

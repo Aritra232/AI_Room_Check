@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     openai_model: str | None = None
     gemini_api_key: str
     gemini_model: str = "gemini-3.1-pro-preview"
+    # Damage-box requests for a large upload are split into batches that run in parallel.
+    # Lower this if Gemini starts returning 429 (rate limit) errors.
+    gemini_max_parallel_requests: int = 6
     database_url: str
     database_name: str
     aws_access_key_id: str

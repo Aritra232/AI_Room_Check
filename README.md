@@ -54,6 +54,13 @@ FastAPI service for AI-powered property inspection.
 The default vision model is `gemini-3.1-pro-preview`. You can override it with
 `GEMINI_MODEL` in `.env` if your account uses a different model.
 
+Uploaded photos are first saved as upright JPEGs of at most 2048 px on the long edge, and
+everything after that (both Gemini passes, the boxes, the annotated JPGs) uses those copies.
+The damage-localization pass sends a few photos per Gemini request and runs up to
+`GEMINI_MAX_PARALLEL_REQUESTS` requests at once (default 6); lower it if Gemini returns 429
+rate-limit errors. If one of those requests fails, only its photos lose their boxes: the
+findings are still returned.
+
 Required storage variables in `.env`:
 
 ```text
