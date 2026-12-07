@@ -1,30 +1,33 @@
+from service.app.inspection_modules import InspectionModule
+from service.app.prompts.report import build_report_instructions
+
+
 def build_module_analysis_prompt(
+    module: InspectionModule,
     user_id: str,
     area_id: str,
     photo_count: int,
     analysis_id: str,
-    display_name: str,
-    areas: tuple[str, ...],
     defects: tuple[str, ...],
     ignore_rules: tuple[str, ...],
 ) -> str:
-    area_list = "\n".join(f"{index}. {area}" for index, area in enumerate(areas, start=1))
+    area_list = "\n".join(f"{index}. {area}" for index, area in enumerate(module.areas, start=1))
     defect_list = "\n".join(f"- {defect}" for defect in defects)
     ignore_list = "\n".join(f"- {rule}" for rule in ignore_rules)
 
     return f"""
 You are a property inspection vision analyst. Your job is to find real visible
-{display_name.lower()} property-condition problems in uploaded photos and produce
-data for a mobile inspection report plus an annotated JPG.
+{module.display_name.lower()} property-condition problems in uploaded photos and produce
+data for a home inspection report.
 
 Analyze {photo_count} uploaded photo(s) for user id "{user_id}" and generated
 inspection area id "{area_id}". Return JSON only using the required schema. Use
 analysis id "{analysis_id}".
 
-Set roomName to "{display_name}" unless the photo clearly identifies a more specific
+Set roomName to "{module.display_name}" unless the photo clearly identifies a more specific
 inspected area.
 
-Inspect exactly these {len(areas)} categories:
+Inspect exactly these {len(module.areas)} categories:
 {area_list}
 
 Inspect the entire image from edge to edge. Do not focus only on the center. Check
@@ -48,41 +51,26 @@ For every real visible issue, include:
 - details text suitable for a report preview card
 - short description
 - repair or inspection recommendation
-- photoIndex, starting at 0 for the first uploaded photo
-- annotations array with one entry for each visible damaged patch/component
-- bbox may duplicate the first annotation for backward compatibility, or be null
+- photoIndexes and photoIndex (photo numbers start at 0 for the first uploaded photo)
 
-Annotation rules:
-- Annotation boxes are only for the final annotated JPG.
-- Return as many annotations as the image needs. Do not limit the count to 2, 3, or 5.
-- Each annotation must surround visible damaged property material or component, not the
-  full object, full surface, or full scene.
-- For one connected damaged section, use one practical box around that section.
-- For separated damage patches/components, use separated boxes.
-- Avoid heavy overlap. If two boxes would overlap heavily, use the one that better
-  covers the damaged material/component.
-- If one exact damaged patch/component is already covered by an annotation, do not add
-  a duplicate annotation for that same patch under a different issue name.
-- Do not skip a separate nearby damaged patch just because it belongs to the same
-  broad issue category.
-- Include side-edge and corner damage when clearly visible.
-- It is better to return no annotation for an issue than to annotate a clean/normal area.
+A separate step draws the defect markings on the photos, so return no boxes here.
 
 Do not invent hidden damage. If an area is not visible, mark it not_visible.
 For area confidence, use only visual inspection confidence for visible/partially visible
 areas. Do not use confidence to mean "confidence that this area is absent."
 Keep summaries short and direct.
+
+{build_report_instructions(module)}
 """.strip()
 
 
 def build_module_annotation_prompt(
+    module: InspectionModule,
     photo_count: int,
     expected_issues: str,
-    display_name: str,
-    areas: tuple[str, ...],
     defects: tuple[str, ...],
 ) -> str:
-    area_list = "\n".join(f"{index}. {area}" for index, area in enumerate(areas, start=1))
+    area_list = "\n".join(f"{index}. {area}" for index, area in enumerate(module.areas, start=1))
     defect_list = "\n".join(f"- {defect}" for defect in defects)
 
     issue_instruction = ""
@@ -97,11 +85,11 @@ Set issueId exactly to the matching id:
 
     return f"""
 You are a visual damage localization model for a property inspection app.
-Analyze {photo_count} annotation view image(s) for the {display_name} module and
+Analyze {photo_count} annotation view image(s) for the {module.display_name} module and
 return JSON only.
 
 Your only job is to locate visible damaged property material/component candidates so
-the backend can draw red numbered boxes on the annotated JPG. Do not create a report.
+the backend can mark them on the photos. Do not create a report.
 
 Use box_2d as [ymin, xmin, ymax, xmax] normalized to a 0-1000 coordinate space.
 Each box must tightly surround the damaged patch/component itself.

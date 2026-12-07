@@ -1,14 +1,5 @@
-from service.app.prompts.base import build_module_analysis_prompt, build_module_annotation_prompt
+"""Water heater module (older single-system inspections): what to look for and what to ignore."""
 
-
-DISPLAY_NAME = "Water Heater"
-AREAS = (
-    "Tank condition",
-    "Pipe connections",
-    "Pressure relief valve",
-    "Rust/corrosion",
-    "Leakage/drain pan/venting",
-)
 DEFECTS = (
     "Tank condition: tank rust, corrosion, bulging, dents, cracked casing, leaking seams, staining from leaks, missing burner/electrical covers, damaged insulation jacket, scorch marks, visible casing damage.",
     "Tank condition: box the damaged tank surface, leak stain, bulge, missing cover, scorch mark, or damaged casing section. Do not box the full tank if only a small area is defective.",
@@ -32,25 +23,3 @@ IGNORE_RULES = (
     "Inspect the top connections, side controls, bottom drain valve, drain pan/floor, nearby wall/floor stains, gas/electrical connection, and vent/flue path when visible.",
     "If multiple small rust or leak points are separated, return separate boxes. If corrosion is one connected patch, return one practical tight box.",
 )
-
-
-def build_room_analysis_prompt(
-    user_id: str,
-    room_id: str,
-    photo_count: int,
-    analysis_id: str,
-) -> str:
-    return build_module_analysis_prompt(
-        user_id,
-        room_id,
-        photo_count,
-        analysis_id,
-        DISPLAY_NAME,
-        AREAS,
-        DEFECTS,
-        IGNORE_RULES,
-    )
-
-
-def build_damage_annotation_prompt(photo_count: int, expected_issues: str = "") -> str:
-    return build_module_annotation_prompt(photo_count, expected_issues, DISPLAY_NAME, AREAS, DEFECTS)

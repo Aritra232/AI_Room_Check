@@ -1,8 +1,5 @@
-from service.app.prompts.base import build_module_analysis_prompt, build_module_annotation_prompt
+"""HVAC module (older single-system inspections): what to look for and what to ignore."""
 
-
-DISPLAY_NAME = "HVAC"
-AREAS = ("Outdoor unit", "Indoor unit", "Ducting", "Thermostat/wiring", "Visible leaks/rust/damage")
 DEFECTS = (
     "Outdoor unit: crushed or bent condenser fins, heavily clogged fins, rusted cabinet, missing service panel, loose or broken fan grille, damaged fan blade if visible, crushed casing, unstable or sinking pad, blocked airflow from debris/vegetation, damaged refrigerant line insulation, loose line set.",
     "Outdoor unit: box the damaged fins, rusted/corroded section, missing panel, blocked airflow area, broken grille, damaged line insulation, or unstable pad evidence. Do not box the whole unit unless most of it is damaged.",
@@ -26,25 +23,3 @@ IGNORE_RULES = (
     "If a system component is hidden inside a cabinet, behind a wall, cropped out, or too blurry, mark it not_visible or needs_more_photo instead of guessing.",
     "Inspect left and right sides of the equipment, lower floor/pad area, nearby wall, visible pipe routes, wiring routes, duct joints, and drain outlets.",
 )
-
-
-def build_room_analysis_prompt(
-    user_id: str,
-    room_id: str,
-    photo_count: int,
-    analysis_id: str,
-) -> str:
-    return build_module_analysis_prompt(
-        user_id,
-        room_id,
-        photo_count,
-        analysis_id,
-        DISPLAY_NAME,
-        AREAS,
-        DEFECTS,
-        IGNORE_RULES,
-    )
-
-
-def build_damage_annotation_prompt(photo_count: int, expected_issues: str = "") -> str:
-    return build_module_annotation_prompt(photo_count, expected_issues, DISPLAY_NAME, AREAS, DEFECTS)

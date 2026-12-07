@@ -1,8 +1,5 @@
-from service.app.prompts.base import build_module_analysis_prompt, build_module_annotation_prompt
+"""Roofing module (also served as "roof"): what to look for and what to ignore."""
 
-
-DISPLAY_NAME = "Roof"
-AREAS = ("Shingles/tiles", "Flashing", "Gutters", "Chimney/vents", "Sagging/leaks")
 DEFECTS = (
     "Shingles/tiles: missing shingles/tiles, cracked pieces, curled edges, lifted tabs, loose/slipped tiles, broken corners, exposed underlayment, bare patches, granule loss with clear boundary, punctures, storm or impact damage.",
     "Shingles/tiles: box the damaged group or missing section. Do not box the entire roof plane when only a small group is defective.",
@@ -26,25 +23,3 @@ IGNORE_RULES = (
     "If roof covering is hidden by snow, tarps, heavy vegetation, distance, or image blur, mark affected areas needs_more_photo instead of guessing.",
     "For multi-slope roofs, inspect every visible slope, ridge, valley, edge, dormer, chimney, vent, and gutter run from left to right.",
 )
-
-
-def build_room_analysis_prompt(
-    user_id: str,
-    room_id: str,
-    photo_count: int,
-    analysis_id: str,
-) -> str:
-    return build_module_analysis_prompt(
-        user_id,
-        room_id,
-        photo_count,
-        analysis_id,
-        DISPLAY_NAME,
-        AREAS,
-        DEFECTS,
-        IGNORE_RULES,
-    )
-
-
-def build_damage_annotation_prompt(photo_count: int, expected_issues: str = "") -> str:
-    return build_module_annotation_prompt(photo_count, expected_issues, DISPLAY_NAME, AREAS, DEFECTS)

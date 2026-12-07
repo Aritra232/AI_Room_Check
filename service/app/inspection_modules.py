@@ -2,110 +2,235 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class DescriptionField:
+    """A "Description" line of the inspector's report, e.g. "Sloped roofing material: Asphalt shingles".
+
+    name is printed as the field label; examples are typical values, written the way the report prints them.
+    """
+
+    name: str
+    examples: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class InspectionModule:
     key: str
     display_name: str
     subject_name: str
+    # The AI's own checklist for this module: area statuses, each issue's area, and how large a box may be.
     areas: tuple[str, ...]
-    defects: tuple[str, ...]
-    ignore_rules: tuple[str, ...]
+    # Headings for findings in the report ("SLOPED ROOFING \ Asphalt shingles"). The catch-all
+    # "RECOMMENDATIONS \ General" is always allowed as well.
+    report_categories: tuple[str, ...] = ()
+    # Description fields the AI fills in from photos. These follow the client's sample report and are
+    # placeholders until he sends his full field list.
+    description_fields: tuple[DescriptionField, ...] = ()
+    # Older names that still work in URLs.
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return (self.key, *self.aliases)
 
 
 INSPECTION_MODULES = {
-    "interior": InspectionModule(
-        key="interior",
-        display_name="Interior",
-        subject_name="room",
-        areas=("Ceiling", "Walls", "Windows", "Floor", "Electrical outlets"),
-        defects=(),
-        ignore_rules=(),
-    ),
-    "exterior": InspectionModule(
-        key="exterior",
-        display_name="Exterior",
-        subject_name="exterior area",
-        areas=(
-            "Foundation",
-            "Siding/walls",
-            "Doors/windows",
-            "Drainage/gutters",
-            "Exterior cracks/moisture",
+    module.key: module
+    for module in (
+        InspectionModule(
+            key="interior",
+            display_name="Interior",
+            subject_name="room",
+            areas=("Ceiling", "Walls", "Windows", "Floor", "Electrical outlets", "Doors/trim"),
+            report_categories=("CEILINGS", "WALLS", "FLOORS", "WINDOWS", "DOORS", "TRIM", "STAIRS", "APPLIANCES"),
+            description_fields=(
+                DescriptionField("Major floor finishes", ("Hardwood", "Carpet", "Ceramic tile", "Laminate", "Vinyl")),
+                DescriptionField("Major wall and ceiling finishes", ("Plaster/drywall", "Paneling", "Wallpaper")),
+                DescriptionField("Windows", ("Single/double hung", "Casement", "Sliders", "Fixed")),
+                DescriptionField("Glazing", ("Double", "Single", "Triple")),
+                DescriptionField("Exterior doors - type/material", ("Hinged", "Sliding glass", "Fiberglass", "Steel", "Wood")),
+                DescriptionField("Inventory Range", ("Frigidaire", "GE", "Whirlpool", "Samsung", "LG", "KitchenAid")),
+                DescriptionField("Inventory Dishwasher", ("Frigidaire", "Bosch", "GE", "Whirlpool", "KitchenAid")),
+                DescriptionField("Inventory Refrigerator", ("Frigidaire", "GE", "Whirlpool", "Samsung", "LG")),
+                DescriptionField("Inventory Microwave", ("Frigidaire", "GE", "Whirlpool", "Samsung", "LG")),
+                DescriptionField("Inventory Range hood", ("Frigidaire", "Broan", "GE", "Whirlpool")),
+                DescriptionField("Inventory Washer", ("Whirlpool", "Maytag", "Samsung", "LG", "GE")),
+                DescriptionField("Inventory Dryer", ("Whirlpool", "Maytag", "Samsung", "LG", "GE")),
+            ),
         ),
-        defects=(
-            "foundation cracks, settlement signs, spalling, exposed reinforcement",
-            "siding, stucco, brick, or exterior wall cracks, missing cladding, peeling paint, moisture staining",
-            "damaged exterior doors, damaged window frames, broken glass, failed seals",
-            "loose or clogged gutters, poor drainage, water pooling, downspout problems",
-            "visible exterior cracks, moisture intrusion, damp staining, rot, or water-damaged exterior material",
+        InspectionModule(
+            key="exterior",
+            display_name="Exterior",
+            subject_name="exterior area",
+            areas=(
+                "Foundation",
+                "Siding/walls",
+                "Doors/windows",
+                "Drainage/gutters",
+                "Exterior cracks/moisture",
+                "Driveway/walkways",
+                "Porches/decks/steps",
+            ),
+            report_categories=(
+                "WALLS",
+                "WINDOWS",
+                "DOORS",
+                "ROOF DRAINAGE",
+                "LOT GRADING",
+                "PORCHES, DECKS AND STEPS",
+                "DRIVEWAYS",
+                "WALKWAYS",
+                "GARAGE",
+            ),
+            description_fields=(
+                DescriptionField(
+                    "Wall surfaces and trim",
+                    ("Fiber cement", "Vinyl siding", "Brick", "Stone veneer", "Stucco", "Wood", "Engineered wood"),
+                ),
+                DescriptionField("Driveway", ("Concrete", "Asphalt", "Gravel", "Pavers")),
+                DescriptionField("Walkway", ("Concrete", "Pavers", "Stone", "Gravel")),
+                DescriptionField("Garage", ("Attached", "Detached", "Built-in", "Carport")),
+            ),
         ),
-        ignore_rules=(
-            "Do not report landscaping, dirt, parked objects, shadows, or cosmetic color variation as property defects.",
-            "Report vegetation only when it visibly blocks drainage, damages the structure, or enters building openings.",
+        InspectionModule(
+            key="roofing",
+            display_name="Roofing",
+            subject_name="roof",
+            areas=("Shingles/tiles", "Flashing", "Gutters", "Chimney/vents", "Sagging/leaks"),
+            report_categories=("SLOPED ROOFING", "FLAT ROOFING", "FLASHINGS", "CHIMNEYS", "ROOF DRAINAGE", "SKYLIGHTS"),
+            description_fields=(
+                DescriptionField(
+                    "Sloped roofing material",
+                    ("Asphalt shingles", "Metal", "Clay tile", "Concrete tile", "Slate", "Wood shakes"),
+                ),
+                DescriptionField("Flat roofing material", ("Modified bitumen membrane", "EPDM membrane", "TPO membrane", "Built-up")),
+                DescriptionField("Gutter & downspout material", ("Aluminum", "Galvanized steel", "Vinyl/plastic", "Copper")),
+                DescriptionField("Chimney material", ("Brick", "Stone", "Metal", "Siding-clad")),
+            ),
+            aliases=("roof",),
         ),
-    ),
-    "roof": InspectionModule(
-        key="roof",
-        display_name="Roof",
-        subject_name="roof",
-        areas=("Shingles/tiles", "Flashing", "Gutters", "Chimney/vents", "Sagging/leaks"),
-        defects=(
-            "missing, cracked, curled, loose, or broken shingles/tiles",
-            "damaged flashing around roof edges, valleys, walls, chimneys, skylights, or vents",
-            "damaged or clogged gutters, loose downspouts, poor drainage from roof edge",
-            "cracked chimney, damaged vent boots, loose caps, blocked or damaged roof penetrations",
-            "sagging roof planes, holes, rot, structural deformation, visible water damage",
+        InspectionModule(
+            key="structure",
+            display_name="Structure",
+            subject_name="structure",
+            areas=("Roof framing", "Roof sheathing", "Ceiling/floor framing", "Foundation", "Moisture/stains"),
+            report_categories=("ROOF FRAMING", "FOUNDATIONS", "FLOORS", "WALLS"),
+            description_fields=(
+                DescriptionField("Roof and ceiling framing", ("Rafters/roof joists", "Trusses", "Rafters/ceiling joists")),
+                DescriptionField("Foundation material", ("Poured concrete", "Concrete block", "Brick", "Stone")),
+                DescriptionField("Configuration", ("Basement", "Crawlspace", "Slab-on-grade")),
+                DescriptionField("Floor construction", ("Joists", "Trusses", "Concrete")),
+            ),
         ),
-        ignore_rules=(
-            "Do not report normal roof color variation, light dirt, leaves, or shadows as defects.",
-            "If the roof is too distant or partly hidden, use needs_more_photo for unclear areas.",
+        InspectionModule(
+            key="electrical",
+            display_name="Electrical",
+            subject_name="electrical system",
+            areas=("Service entrance", "Panel exterior", "Panel interior", "Outlets/switches", "Wiring/fixtures"),
+            report_categories=("SERVICE DROP AND SERVICE ENTRANCE", "SERVICE BOX, GROUNDING AND PANEL", "DISTRIBUTION SYSTEM"),
+            description_fields=(
+                DescriptionField("Service size", ("100 Amps (240 Volts)", "150 Amps (240 Volts)", "200 Amps (240 Volts)")),
+                DescriptionField("Main disconnect/service box rating", ("100 Amps", "150 Amps", "200 Amps")),
+                DescriptionField("Distribution panel type and location", ("Breakers - garage", "Breakers - basement", "Breakers - exterior wall")),
+                DescriptionField(
+                    "Distribution wire (conductor) material and type",
+                    ("Copper - non-metallic sheathed", "Aluminum - multi-strand"),
+                ),
+                DescriptionField(
+                    "Type and number of outlets (receptacles)",
+                    ("Grounded - typical", "Grounded - minimal", "Ungrounded - typical"),
+                ),
+            ),
         ),
-    ),
-    "hvac": InspectionModule(
-        key="hvac",
-        display_name="HVAC",
-        subject_name="HVAC equipment",
-        areas=("Outdoor unit", "Indoor unit", "Ducting", "Thermostat/wiring", "Visible leaks/rust/damage"),
-        defects=(
-            "damaged condenser fins, rust, missing panels, unstable pad, blocked airflow",
-            "visible indoor unit leaks, rust, damaged cabinet, clogged filter access, unsafe installation",
-            "crushed, disconnected, leaking, torn, or poorly supported ducting",
-            "exposed wiring, damaged disconnect, unsafe thermostat wiring, missing covers",
-            "visible water leaks, refrigerant line damage, rust, corrosion, broken panels, or physical equipment damage",
+        InspectionModule(
+            key="heating",
+            display_name="Heating",
+            subject_name="heating system",
+            areas=("Heating equipment", "Fireplace/stove", "Flue/venting", "Gas/fuel connections", "Ductwork/registers"),
+            report_categories=("FURNACE", "HEAT PUMP", "BOILER", "FIREPLACE", "CHIMNEY AND VENT", "GAS PIPING", "DUCTWORK"),
+            description_fields=(
+                DescriptionField(
+                    "Heating system type",
+                    ("Furnace", "Heat pump", "Boiler", "Fireplace", "Electric baseboard", "Ductless mini-split"),
+                ),
+                DescriptionField("Fuel/energy source", ("Gas", "Electricity", "Propane", "Oil", "Wood")),
+                DescriptionField("Heat distribution", ("Ducts and registers", "Radiators", "Baseboards")),
+                DescriptionField("Heating equipment manufacturer", ("Carrier", "Trane", "Lennox", "Goodman", "Rheem")),
+                DescriptionField("Fireplace/stove", ("Gas fireplace", "Wood-burning fireplace", "Gas logs", "Wood stove")),
+            ),
         ),
-        ignore_rules=(
-            "Do not report normal dust or equipment age unless visible damage or unsafe condition exists.",
-            "Do not infer internal mechanical failure that is not visible in the photo.",
+        InspectionModule(
+            key="cooling",
+            display_name="Cooling & Heat Pump",
+            subject_name="cooling system",
+            areas=("Outdoor unit", "Pad/clearance", "Refrigerant lines", "Indoor coil/condensate", "Electrical disconnect"),
+            report_categories=("AIR CONDITIONING", "HEAT PUMP", "DUCTWORK"),
+            description_fields=(
+                DescriptionField("Air conditioning type", ("Central", "Ductless mini-split", "Heat pump")),
+                DescriptionField("Cooling equipment manufacturer", ("Carrier", "Trane", "Lennox", "Goodman", "Rheem")),
+                DescriptionField("Cooling capacity", ("24,000 BTU/hr (2 tons)", "36,000 BTU/hr (3 tons)")),
+            ),
         ),
-    ),
-    "water_heater": InspectionModule(
-        key="water_heater",
-        display_name="Water Heater",
-        subject_name="water heater",
-        areas=(
-            "Tank condition",
-            "Pipe connections",
-            "Pressure relief valve",
-            "Rust/corrosion",
-            "Leakage/drain pan/venting",
+        InspectionModule(
+            key="insulation",
+            display_name="Insulation & Ventilation",
+            subject_name="attic insulation and ventilation",
+            areas=("Attic insulation", "Attic ventilation", "Exhaust fan venting", "Air/vapor barrier", "Moisture/condensation"),
+            report_categories=("ATTIC/ROOF", "EXHAUST FANS", "WALLS", "FOUNDATION"),
+            description_fields=(
+                DescriptionField("Attic/roof insulation material", ("Glass fiber", "Cellulose", "Mineral wool", "Spray foam")),
+                DescriptionField("Attic/roof insulation amount/value", ("R-30", "R-38", "R-19")),
+                DescriptionField("Attic/roof ventilation", ("Ridge vent", "Soffit vents", "Gable vents", "Roof vents")),
+            ),
         ),
-        defects=(
-            "tank rust, corrosion, bulging, leakage, missing covers, damaged insulation",
-            "leaking or corroded pipe connections, loose fittings, damaged shutoff connections",
-            "damaged pressure relief valve, missing discharge pipe, unsafe discharge routing",
-            "rust, corrosion, staining, mineral deposits, or visible deterioration on tank, fittings, or nearby parts",
-            "water in drain pan, floor staining around heater, active leak evidence, damaged or disconnected venting",
+        InspectionModule(
+            key="plumbing",
+            display_name="Plumbing",
+            subject_name="plumbing system",
+            areas=("Supply piping/shutoff", "Fixtures/faucets", "Drains/traps", "Water heater", "Leaks/water damage"),
+            report_categories=("SUPPLY PLUMBING", "WATER HEATER", "WASTE PLUMBING", "FIXTURES AND FAUCETS", "GAS PIPING"),
+            description_fields=(
+                DescriptionField("Supply piping in building", ("Copper", "PEX", "CPVC", "Galvanized steel")),
+                DescriptionField("Waste and vent piping in building", ("PVC plastic", "ABS plastic", "Cast iron")),
+                DescriptionField("Main water shut off valve at the", ("Near water heater", "Basement", "Garage", "Utility room")),
+                DescriptionField("Water heater type", ("Tankless/On demand", "Conventional tank", "Heat pump water heater")),
+                DescriptionField("Water heater fuel/energy source", ("Gas", "Electric", "Propane")),
+                DescriptionField("Water heater manufacturer", ("Rinnai", "Rheem", "A.O. Smith", "Bradford White", "Navien")),
+                DescriptionField("Tank capacity", ("40 gallons", "50 gallons", "75 gallons")),
+            ),
         ),
-        ignore_rules=(
-            "Do not report brand, labels, normal pipe layout, or age as defects by themselves.",
-            "Do not infer combustion or pressure problems unless visible evidence exists.",
+        # Single-system inspections from the app's older flow. Full reports use heating, cooling and plumbing.
+        InspectionModule(
+            key="hvac",
+            display_name="HVAC",
+            subject_name="HVAC equipment",
+            areas=("Outdoor unit", "Indoor unit", "Ducting", "Thermostat/wiring", "Visible leaks/rust/damage"),
+            report_categories=("FURNACE", "HEAT PUMP", "AIR CONDITIONING", "DUCTWORK"),
         ),
-    ),
+        InspectionModule(
+            key="water_heater",
+            display_name="Water Heater",
+            subject_name="water heater",
+            areas=(
+                "Tank condition",
+                "Pipe connections",
+                "Pressure relief valve",
+                "Rust/corrosion",
+                "Leakage/drain pan/venting",
+            ),
+            report_categories=("WATER HEATER",),
+        ),
+    )
 }
+
+_MODULES_BY_NAME = {name: module for module in INSPECTION_MODULES.values() for name in module.names}
+
+# Every name accepted in URLs, including aliases.
+INSPECTION_TYPE_NAMES = tuple(_MODULES_BY_NAME)
 
 
 def get_inspection_module(inspection_type: str) -> InspectionModule:
     key = inspection_type.lower().replace("-", "_")
-    if key not in INSPECTION_MODULES:
-        allowed = ", ".join(INSPECTION_MODULES)
+    if key not in _MODULES_BY_NAME:
+        allowed = ", ".join(INSPECTION_TYPE_NAMES)
         raise ValueError(f"Unsupported inspection type '{inspection_type}'. Allowed: {allowed}.")
-    return INSPECTION_MODULES[key]
+    return _MODULES_BY_NAME[key]
