@@ -43,6 +43,9 @@ MAX_ANNOTATION_VIEWS_PER_REQUEST = 48
 CIRCLE_PADDING = 1.3
 MIN_CIRCLE_RADIUS = 0.06
 MAX_TEXT_LENGTH = 1500
+# The suggestion that holds the description photos no field uses.
+GENERAL_FIELD = "General"
+GENERAL_PHOTOS_VALUE = "Other photos"
 
 logger = logging.getLogger(__name__)
 
@@ -373,6 +376,7 @@ async def analyze_room_photos(
     _normalize_risk_summary(payload)
     _finalize_photo_labels(payload, photo_count)
     _normalize_description_suggestions(payload, module, photo_count)
+    _assign_description_photos(payload, module)
     _attach_issue_circles(payload, image_paths)
     payload["issuesFound"] = len(payload.get("detectedIssues", []))
     return RoomAnalysis(**payload)
@@ -1667,6 +1671,32 @@ def _normalize_description_suggestions(payload: dict, module: InspectionModule, 
             "confidence": _clamp_confidence(confidence) if confidence is not None else None,
         }
     payload["descriptionSuggestions"] = list(merged.values())
+
+
+def _assign_description_photos(payload: dict, module: InspectionModule) -> None:
+    """Every description photo in the report once, as in the inspector's reports.
+
+    Suggestions go in the module's field order, and a photo stays only with the first one that lists it. The
+    description photos no suggestion uses go to a "General" suggestion, as the inspector puts his other photos
+    under the section's General text.
+    """
+    order = {field.name: position for position, field in enumerate(module.description_fields)}
+    suggestions = sorted(payload["descriptionSuggestions"], key=lambda item: order.get(item["field"], len(order)))
+    used: set[int] = set()
+    for suggestion in suggestions:
+        suggestion["photoIndexes"] = [photo for photo in suggestion["photoIndexes"] if photo not in used]
+        used.update(suggestion["photoIndexes"])
+    leftover = [
+        label["photoIndex"]
+        for label in payload["photoLabels"]
+        if label["kind"] == "description" and label["photoIndex"] not in used
+    ]
+    if leftover:
+        # First, as his General photos come right after the section's General text.
+        suggestions.insert(
+            0, {"field": GENERAL_FIELD, "value": GENERAL_PHOTOS_VALUE, "photoIndexes": leftover, "confidence": None}
+        )
+    payload["descriptionSuggestions"] = suggestions
 
 
 def _attach_issue_circles(payload: dict, image_paths: list[Path]) -> None:

@@ -119,7 +119,9 @@ The response includes:
 - `photoLabels`: one per photo, `{photoIndex, kind: "description" | "defect", caption}`. A photo is
   `defect` exactly when a finding (other than a Safe one) is on it.
 - `descriptionSuggestions`: `{field, value, photoIndexes, confidence}`. The backend shows them to the
-  inspector to accept or dismiss.
+  inspector to accept or dismiss. Each description photo is in exactly one suggestion: the first in the
+  module's field order that lists it. Description photos no field uses go to a `General: Other photos`
+  suggestion, listed first (the inspector puts such photos under the section's General text).
 - `detectedIssues`: each finding with `photoIndex` (main photo), `photoIndexes` (all its photos, main
   first), `category`, `subcategory`, `conditionLabel`, `reportText`, `trade`, `task`, `time`, `cost`,
   `summarySuggested`, the older fields (`area`, `issueType`, `riskLevel`, `details`, `recommendation`, ...),
