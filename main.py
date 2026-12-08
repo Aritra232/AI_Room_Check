@@ -14,7 +14,15 @@ from pydantic import TypeAdapter, ValidationError
 
 from service.app.config import settings
 from service.app.db import get_room_analysis, save_room_analysis, save_room_confirmation
-from service.app.inspection_modules import INSPECTION_TYPE_NAMES, get_inspection_module
+from service.app.inspection_modules import INSPECTION_MODULES, INSPECTION_TYPE_NAMES, get_inspection_module
+from service.app.report_style import (
+    COST_OPTIONS,
+    GENERAL_CATEGORY,
+    GENERAL_SUBCATEGORY,
+    STYLE_EXAMPLES,
+    TASK_OPTIONS,
+    TIME_OPTIONS,
+)
 from service.app.schemas import (
     MAX_CIRCLES_PER_PHOTO,
     Circle,
@@ -29,6 +37,8 @@ from service.app.services.s3_storage import analysis_image_key, upload_images
 from service.app.services.storage import ALLOWED_CONTENT_TYPES, load_working_image, save_uploads
 
 
+import utils.transport
+import utils.session
 app = FastAPI(title=settings.app_name)
 
 
@@ -182,6 +192,36 @@ async def confirm_inspection_analysis(
 
     await save_room_confirmation(user_id, room_id, payload.model_dump())
     return ConfirmAnalysisResponse(userId=user_id, roomId=room_id, status="saved")
+
+
+@app.get("/api/report-options")
+async def report_options() -> dict:
+    """The lists the AI writes reports with, so the app can offer the same choices when the inspector types.
+
+    Per module: its description fields (with typical values) and finding categories. Then the catch-all
+    category and the Task / Time / Cost options. All are placeholders until the client sends his own lists.
+    """
+    condition_labels: list[str] = []
+    for example in STYLE_EXAMPLES:
+        if example.condition_label and example.condition_label not in condition_labels:
+            condition_labels.append(example.condition_label)
+    return {
+        "modules": {
+            key: {
+                "displayName": module.display_name,
+                "descriptionFields": [
+                    {"name": field.name, "examples": list(field.examples)} for field in module.description_fields
+                ],
+                "categories": list(module.report_categories),
+            }
+            for key, module in INSPECTION_MODULES.items()
+        },
+        "generalCategory": {"category": GENERAL_CATEGORY, "subcategory": GENERAL_SUBCATEGORY},
+        "conditionLabelExamples": condition_labels,
+        "taskOptions": list(TASK_OPTIONS),
+        "timeOptions": list(TIME_OPTIONS),
+        "costOptions": list(COST_OPTIONS),
+    }
 
 
 @app.post("/api/annotations/circles", response_class=Response)
