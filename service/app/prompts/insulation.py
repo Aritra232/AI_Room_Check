@@ -15,6 +15,9 @@ DEFECTS = (
 IGNORE_RULES = (
     "Do not report the insulation type, its color, or normal settling as a defect.",
     "Do not estimate an R-value as a defect unless the depth is clearly very low or insulation is missing.",
+    "Insulation that is thinner or pushed aside around ducts, equipment, the attic access or a walkway is normal. "
+    "Report missing insulation only where a clear area of the ceiling (bare drywall or joists between the "
+    "insulation) is exposed.",
     "Do not report normal wood darkening on old sheathing as mold unless the growth or staining is clear.",
     "If the attic is only partly visible from the hatch, report only what is visible and mark the rest not_visible.",
 )

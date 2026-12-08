@@ -6,10 +6,12 @@ class DescriptionField:
     """A "Description" line of the inspector's report, e.g. "Sloped roofing material: Asphalt shingles".
 
     name is printed as the field label; examples are typical values, written the way the report prints them.
+    hint tells the AI how to choose between values that are easy to confuse.
     """
 
     name: str
     examples: tuple[str, ...]
+    hint: str = ""
 
 
 @dataclass(frozen=True)
@@ -115,7 +117,12 @@ INSPECTION_MODULES = {
             areas=("Roof framing", "Roof sheathing", "Ceiling/floor framing", "Foundation", "Moisture/stains"),
             report_categories=("ROOF FRAMING", "FOUNDATIONS", "FLOORS", "WALLS"),
             description_fields=(
-                DescriptionField("Roof and ceiling framing", ("Rafters/roof joists", "Trusses", "Rafters/ceiling joists")),
+                DescriptionField(
+                    "Roof and ceiling framing",
+                    ("Rafters/roof joists", "Trusses", "Rafters/ceiling joists"),
+                    hint="Trusses only when truss webs (diagonal members) or metal gusset plates are visible; "
+                    "otherwise rafters.",
+                ),
                 DescriptionField("Foundation material", ("Poured concrete", "Concrete block", "Brick", "Stone")),
                 DescriptionField("Configuration", ("Basement", "Crawlspace", "Slab-on-grade")),
                 DescriptionField("Floor construction", ("Joists", "Trusses", "Concrete")),
@@ -151,11 +158,13 @@ INSPECTION_MODULES = {
                 DescriptionField(
                     "Heating system type",
                     ("Furnace", "Heat pump", "Boiler", "Fireplace", "Electric baseboard", "Ductless mini-split"),
+                    hint="The kind of system, never a part of it: an air handler or coil belongs to a heat pump or a "
+                    "furnace system (tell which from its data plate or the outdoor unit). A fireplace is a value of "
+                    "this field, next to the main system.",
                 ),
                 DescriptionField("Fuel/energy source", ("Gas", "Electricity", "Propane", "Oil", "Wood")),
                 DescriptionField("Heat distribution", ("Ducts and registers", "Radiators", "Baseboards")),
                 DescriptionField("Heating equipment manufacturer", ("Carrier", "Trane", "Lennox", "Goodman", "Rheem")),
-                DescriptionField("Fireplace/stove", ("Gas fireplace", "Wood-burning fireplace", "Gas logs", "Wood stove")),
             ),
         ),
         InspectionModule(

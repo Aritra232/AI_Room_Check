@@ -41,7 +41,7 @@ MAX_ANNOTATION_VIEWS_PER_REQUEST = 48
 # A red circle is drawn around each box: its radii are half the box sides times this, so it clears the box
 # corners a little, and never smaller than this share of the photo's shorter side.
 CIRCLE_PADDING = 1.3
-MIN_CIRCLE_RADIUS = 0.035
+MIN_CIRCLE_RADIUS = 0.06
 MAX_TEXT_LENGTH = 1500
 
 logger = logging.getLogger(__name__)
@@ -670,6 +670,9 @@ def _attach_damage_annotations(
     image_sizes = [_image_size(path) for path in image_paths]
     allowed_areas = set(module.areas)
     defect_photos = _defect_photo_indexes(payload)
+    # Photos the analysis already reported on: an unmatched box there is part of that finding or noise,
+    # never a finding of its own.
+    reported_photos = _issue_photo_indexes(payload.get("detectedIssues", []))
     fallback_issues: dict[tuple[int, str], dict] = {}
     # Boxes Gemini tied to an issue that the analysis didn't report on that photo.
     other_photo_boxes: list[tuple[dict, int, dict]] = []
@@ -696,7 +699,7 @@ def _attach_damage_annotations(
         if not target_issue:
             # Damage the analysis didn't report becomes a new issue only on a photo labeled as a defect
             # photo; on the photos that just document the house it would be an invented defect.
-            if photo_index not in defect_photos:
+            if photo_index not in defect_photos or photo_index in reported_photos:
                 continue
             target_issue = _fallback_issue_for_annotation(
                 payload,
@@ -837,6 +840,7 @@ def _fallback_issue_for_annotation(
         "description": annotation.get("evidence") or f"Visible {issue_type.lower()} detected.",
         "details": annotation.get("evidence") or f"Visible {issue_type.lower()} detected.",
         "recommendation": _default_recommendation(area),
+        "conditionLabel": _clean_text(issue_type, 60),
         "photoIndexes": [photo_index],
         "bbox": None,
         "annotations": [],
@@ -1672,13 +1676,54 @@ def _attach_issue_circles(payload: dict, image_paths: list[Path]) -> None:
         photos = []
         for photo in _issue_photos(issue):
             size = image_sizes[photo] if photo < len(image_sizes) else None
-            circles = [
-                _circle_for_bbox(annotation["bbox"], size)
+            boxes = [
+                annotation["bbox"]
                 for annotation in issue.get("annotations", [])
                 if annotation.get("photoIndex") == photo and size
             ]
+            circles = [_circle_for_bbox(box, size) for box in _merge_overlapping_boxes(boxes)] if size else []
             photos.append({"photoIndex": photo, "circles": circles[:MAX_CIRCLES_PER_PHOTO], "circledImageUrl": None})
         issue["photos"] = photos
+
+
+CIRCLE_MERGE_OVERLAP = 0.1
+
+
+def _merge_overlapping_boxes(boxes: list[dict]) -> list[dict]:
+    """Joins boxes whose circles would overlap a lot into one box around them, so one defect gets one
+    circle instead of a tangle of crossing ellipses. Overlap is measured on the circles' padded extents:
+    the shared area as a share of the smaller one."""
+
+    def padded(box: dict) -> tuple[float, float, float, float]:
+        cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        half_w, half_h = box["width"] / 2 * CIRCLE_PADDING, box["height"] / 2 * CIRCLE_PADDING
+        return cx - half_w, cy - half_h, cx + half_w, cy + half_h
+
+    def overlap(a: dict, b: dict) -> float:
+        ax0, ay0, ax1, ay1 = padded(a)
+        bx0, by0, bx1, by1 = padded(b)
+        shared = max(0.0, min(ax1, bx1) - max(ax0, bx0)) * max(0.0, min(ay1, by1) - max(ay0, by0))
+        smaller = min((ax1 - ax0) * (ay1 - ay0), (bx1 - bx0) * (by1 - by0))
+        return shared / smaller if smaller > 0 else 0.0
+
+    merged = [dict(box) for box in boxes]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(merged)):
+            for j in range(i + 1, len(merged)):
+                if overlap(merged[i], merged[j]) >= CIRCLE_MERGE_OVERLAP:
+                    a, b = merged[i], merged[j]
+                    x0, y0 = min(a["x"], b["x"]), min(a["y"], b["y"])
+                    x1 = max(a["x"] + a["width"], b["x"] + b["width"])
+                    y1 = max(a["y"] + a["height"], b["y"] + b["height"])
+                    merged[i] = {"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}
+                    del merged[j]
+                    changed = True
+                    break
+            if changed:
+                break
+    return merged
 
 
 def _circle_for_bbox(bbox: dict, image_size: tuple[int, int]) -> dict:

@@ -17,5 +17,7 @@ IGNORE_RULES = (
     "Do not report normal copper patina, clean PVC, or intact fittings as corrosion or leaks.",
     "Do not infer hidden leaks, low water pressure, or sewer problems that the photo cannot show.",
     "A drain stopper is a defect only when it is visibly missing parts, disconnected, or not seated in the drain.",
+    "Water running from a faucet, shower head, tub spout or hose bib is the inspector testing it, not a leak. "
+    "Report a leak only where water escapes from a pipe, joint, valve body or fixture base.",
     "If a fixture or pipe is cropped out, hidden in a cabinet, or too dark, mark it not_visible or needs_more_photo instead of guessing.",
 )
