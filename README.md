@@ -92,7 +92,12 @@ POST /api/users/{user_id}/inspections/{inspection_type}/analyze
 GET  /api/users/{user_id}/inspections/{inspection_type}/{room_id}/analysis
 POST /api/users/{user_id}/inspections/{inspection_type}/{room_id}/analysis/confirm
 POST /api/annotations/circles
+GET  /api/report-options
 ```
+
+`GET /api/report-options` returns the lists the AI writes reports with: per module its description fields
+(with typical values) and finding categories, the catch-all category, and the Task / Time / Cost options.
+The backend passes them to the app for its pickers (`GET /reports/options`).
 
 In FastAPI Swagger docs, `inspection_type` appears as a dropdown with the values in the table above.
 
