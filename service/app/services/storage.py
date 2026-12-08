@@ -43,13 +43,21 @@ async def save_uploads(files: list[UploadFile], output_dir: Path) -> list[Path]:
 
 
 def _save_working_copy(contents: bytes, output_path: Path) -> None:
+    load_working_image(contents).save(output_path, format="JPEG", quality=WORKING_PHOTO_JPEG_QUALITY, optimize=True)
+
+
+def load_working_image(contents: bytes) -> Image.Image:
+    """The photo upright (EXIF rotation applied), RGB, at most WORKING_PHOTO_MAX_EDGE on the long edge.
+
+    Raises OSError or Image.DecompressionBombError when the bytes aren't a readable image.
+    """
     with Image.open(BytesIO(contents)) as image:
         # Lets the JPEG decoder skip detail we would throw away (48 MP photos decode at 1/2 or 1/4).
         image.draft("RGB", (WORKING_PHOTO_MAX_EDGE, WORKING_PHOTO_MAX_EDGE))
         upright = ImageOps.exif_transpose(image).convert("RGB")
 
     upright.thumbnail((WORKING_PHOTO_MAX_EDGE, WORKING_PHOTO_MAX_EDGE), Image.Resampling.LANCZOS)
-    upright.save(output_path, format="JPEG", quality=WORKING_PHOTO_JPEG_QUALITY, optimize=True)
+    return upright
 
 
 def delete_paths(paths: list[Path]) -> None:

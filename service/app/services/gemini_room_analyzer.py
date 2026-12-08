@@ -12,9 +12,17 @@ from google.genai import types
 from PIL import Image
 
 from service.app.config import settings
-from service.app.inspection_modules import get_inspection_module
+from service.app.inspection_modules import InspectionModule, get_inspection_module
 from service.app.prompts import build_damage_annotation_prompt, build_room_analysis_prompt
-from service.app.schemas import RoomAnalysis
+from service.app.report_style import (
+    COST_OPTIONS,
+    GENERAL_CATEGORY,
+    GENERAL_SUBCATEGORY,
+    PHOTO_KINDS,
+    TASK_OPTIONS,
+    TIME_OPTIONS,
+)
+from service.app.schemas import MAX_CIRCLES_PER_PHOTO, RoomAnalysis
 
 
 RISK_LEVELS = {"Safe", "Low Risk", "Medium Risk", "High Risk", "Critical Risk"}
@@ -30,8 +38,68 @@ ANNOTATION_VIEW_MAX_EDGE = 1280
 GEMINI_JPEG_QUALITY = 85
 # Each photo becomes up to 12 zoomed views. A box request holds whole photos, at most this many views.
 MAX_ANNOTATION_VIEWS_PER_REQUEST = 48
+# A red circle is drawn around each box: its radii are half the box sides times this, so it clears the box
+# corners a little, and never smaller than this share of the photo's shorter side.
+CIRCLE_PADDING = 1.3
+MIN_CIRCLE_RADIUS = 0.035
+MAX_TEXT_LENGTH = 1500
 
 logger = logging.getLogger(__name__)
+
+# How large a box may be, by the issue's area (see _is_oversized_bbox). Areas in none of these sets
+# (outlets, switches) get the strictest limits.
+BROAD_SURFACE_AREAS = {"Ceiling", "Shingles/tiles", "Sagging/leaks", "Roof sheathing"}
+WALL_LIKE_AREAS = {
+    "Walls",
+    "Foundation",
+    "Siding/walls",
+    "Exterior cracks/moisture",
+    "Driveway/walkways",
+    "Roof framing",
+    "Ceiling/floor framing",
+    "Moisture/stains",
+    "Attic insulation",
+    "Moisture/condensation",
+    "Leaks/water damage",
+}
+OPENING_AREAS = {"Windows", "Doors/windows", "Doors/trim"}
+COMPONENT_AREAS = {
+    "Outdoor unit",
+    "Indoor unit",
+    "Ducting",
+    "Thermostat/wiring",
+    "Visible leaks/rust/damage",
+    "Tank condition",
+    "Pipe connections",
+    "Pressure relief valve",
+    "Rust/corrosion",
+    "Leakage/drain pan/venting",
+    "Flashing",
+    "Gutters",
+    "Chimney/vents",
+    "Drainage/gutters",
+    "Porches/decks/steps",
+    "Service entrance",
+    "Panel exterior",
+    "Panel interior",
+    "Wiring/fixtures",
+    "Heating equipment",
+    "Fireplace/stove",
+    "Flue/venting",
+    "Gas/fuel connections",
+    "Ductwork/registers",
+    "Pad/clearance",
+    "Refrigerant lines",
+    "Indoor coil/condensate",
+    "Electrical disconnect",
+    "Attic ventilation",
+    "Exhaust fan venting",
+    "Air/vapor barrier",
+    "Supply piping/shutoff",
+    "Fixtures/faucets",
+    "Drains/traps",
+    "Water heater",
+}
 
 
 @dataclass(frozen=True)
@@ -43,65 +111,82 @@ class AnnotationView:
     label: str
 
 
-ROOM_ANALYSIS_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "properties": {
-        "roomName": {"type": "string"},
-        "severitySummary": {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "critical": {"type": "integer"},
-                "high": {"type": "integer"},
-                "medium": {"type": "integer"},
-                "low": {"type": "integer"},
-                "safe": {"type": "integer"},
+RISK_LEVEL_ENUM = ["Safe", "Low Risk", "Medium Risk", "High Risk", "Critical Risk"]
+
+
+def _severity_counts_schema() -> dict:
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {key: {"type": "integer"} for key in ("critical", "high", "medium", "low", "safe")},
+        "required": ["critical", "high", "medium", "low", "safe"],
+    }
+
+
+def _analysis_schema_for(module: InspectionModule) -> dict:
+    """Gemini's response schema for the analysis request. Boxes come from the separate box-finding requests."""
+    areas = list(module.areas)
+    string = {"type": "string"}
+    issue_properties = {
+        "id": string,
+        "photoIndex": {"type": "integer"},
+        "photoIndexes": {"type": "array", "items": {"type": "integer"}},
+        "area": {"type": "string", "enum": areas},
+        "issueType": string,
+        "riskLevel": {"type": "string", "enum": RISK_LEVEL_ENUM},
+        "confidence": {"type": "integer"},
+        "location": string,
+        "description": string,
+        "details": string,
+        "recommendation": string,
+        "category": {"type": "string", "enum": [*module.report_categories, GENERAL_CATEGORY]},
+        "subcategory": string,
+        "conditionLabel": string,
+        "reportText": string,
+        "trade": string,
+        "task": {"type": "string", "enum": list(TASK_OPTIONS)},
+        "time": {"type": "string", "enum": list(TIME_OPTIONS)},
+        "cost": {"type": "string", "enum": list(COST_OPTIONS)},
+        "summarySuggested": {"type": "boolean"},
+    }
+    properties = {
+        "roomName": string,
+        "photoLabels": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "photoIndex": {"type": "integer"},
+                    "kind": {"type": "string", "enum": list(PHOTO_KINDS)},
+                    "caption": string,
+                },
+                "required": ["photoIndex", "kind", "caption"],
             },
-            "required": ["critical", "high", "medium", "low", "safe"],
         },
+        "severitySummary": _severity_counts_schema(),
         "overallRisk": {
             "type": "object",
             "additionalProperties": False,
             "properties": {
                 "score": {"type": "integer"},
-                "level": {
-                    "type": "string",
-                    "enum": ["Safe", "Low Risk", "Medium Risk", "High Risk", "Critical Risk"],
-                },
-                "breakdown": {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "properties": {
-                        "critical": {"type": "integer"},
-                        "high": {"type": "integer"},
-                        "medium": {"type": "integer"},
-                        "low": {"type": "integer"},
-                        "safe": {"type": "integer"},
-                    },
-                    "required": ["critical", "high", "medium", "low", "safe"],
-                },
+                "level": {"type": "string", "enum": RISK_LEVEL_ENUM},
+                "breakdown": _severity_counts_schema(),
             },
             "required": ["score", "level", "breakdown"],
         },
-        "aiInsightSummary": {"type": "array", "items": {"type": "string"}},
+        "aiInsightSummary": {"type": "array", "items": string},
         "recommendedActions": {
             "type": "array",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    "issueType": {"type": "string"},
-                    "area": {
-                        "type": "string",
-                        "enum": ["Ceiling", "Walls", "Windows", "Floor", "Electrical outlets"],
-                    },
-                    "riskLevel": {
-                        "type": "string",
-                        "enum": ["Safe", "Low Risk", "Medium Risk", "High Risk", "Critical Risk"],
-                    },
-                    "description": {"type": "string"},
-                    "action": {"type": "string"},
+                    "issueType": string,
+                    "area": {"type": "string", "enum": areas},
+                    "riskLevel": {"type": "string", "enum": RISK_LEVEL_ENUM},
+                    "description": string,
+                    "action": string,
                 },
                 "required": ["issueType", "area", "riskLevel", "description", "action"],
             },
@@ -111,70 +196,8 @@ ROOM_ANALYSIS_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "properties": {
-                    "id": {"type": "string"},
-                    "photoIndex": {"type": "integer"},
-                    "area": {
-                        "type": "string",
-                        "enum": ["Ceiling", "Walls", "Windows", "Floor", "Electrical outlets"],
-                    },
-                    "issueType": {"type": "string"},
-                    "riskLevel": {
-                        "type": "string",
-                        "enum": ["Safe", "Low Risk", "Medium Risk", "High Risk", "Critical Risk"],
-                    },
-                    "confidence": {"type": "integer"},
-                    "location": {"type": "string"},
-                    "description": {"type": "string"},
-                    "details": {"type": "string"},
-                    "recommendation": {"type": "string"},
-                    "bbox": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {
-                            "x": {"type": "integer"},
-                            "y": {"type": "integer"},
-                            "width": {"type": "integer"},
-                            "height": {"type": "integer"},
-                        },
-                        "required": ["x", "y", "width", "height"],
-                    },
-                    "annotations": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "properties": {
-                                "markerNumber": {"type": "integer"},
-                                "bbox": {
-                                    "type": "object",
-                                    "additionalProperties": False,
-                                    "properties": {
-                                        "x": {"type": "integer"},
-                                        "y": {"type": "integer"},
-                                        "width": {"type": "integer"},
-                                        "height": {"type": "integer"},
-                                    },
-                                    "required": ["x", "y", "width", "height"],
-                                },
-                            },
-                            "required": ["markerNumber", "bbox"],
-                        },
-                    },
-                },
-                "required": [
-                    "id",
-                    "photoIndex",
-                    "area",
-                    "issueType",
-                    "riskLevel",
-                    "confidence",
-                    "location",
-                    "description",
-                    "details",
-                    "recommendation",
-                    "annotations",
-                ],
+                "properties": issue_properties,
+                "required": list(issue_properties),
             },
         },
         "areas": {
@@ -183,32 +206,46 @@ ROOM_ANALYSIS_SCHEMA = {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
-                    "name": {
-                        "type": "string",
-                        "enum": ["Ceiling", "Walls", "Windows", "Floor", "Electrical outlets"],
-                    },
+                    "name": {"type": "string", "enum": areas},
                     "visible": {"type": "boolean"},
                     "status": {
                         "type": "string",
                         "enum": ["checked", "issue_found", "not_visible", "needs_more_photo"],
                     },
                     "confidence": {"type": "integer"},
-                    "note": {"type": "string"},
+                    "note": string,
                 },
                 "required": ["name", "visible", "status", "confidence", "note"],
             },
         },
-    },
-    "required": [
+    }
+    required = [
         "roomName",
+        "photoLabels",
         "severitySummary",
         "overallRisk",
         "aiInsightSummary",
         "recommendedActions",
         "detectedIssues",
         "areas",
-    ],
-}
+    ]
+    if module.description_fields:
+        properties["descriptions"] = {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "field": {"type": "string", "enum": [field.name for field in module.description_fields]},
+                    "value": string,
+                    "photoIndexes": {"type": "array", "items": {"type": "integer"}},
+                    "confidence": {"type": "integer"},
+                },
+                "required": ["field", "value", "photoIndexes", "confidence"],
+            },
+        }
+        required.append("descriptions")
+    return {"type": "object", "additionalProperties": False, "properties": properties, "required": required}
 
 
 DAMAGE_ANNOTATION_SCHEMA = {
@@ -256,15 +293,6 @@ DAMAGE_ANNOTATION_SCHEMA = {
 }
 
 
-def _analysis_schema_for(areas: tuple[str, ...]) -> dict:
-    schema = deepcopy(ROOM_ANALYSIS_SCHEMA)
-    area_enum = list(areas)
-    schema["properties"]["recommendedActions"]["items"]["properties"]["area"]["enum"] = area_enum
-    schema["properties"]["detectedIssues"]["items"]["properties"]["area"]["enum"] = area_enum
-    schema["properties"]["areas"]["items"]["properties"]["name"]["enum"] = area_enum
-    return schema
-
-
 def _annotation_schema_for(areas: tuple[str, ...]) -> dict:
     schema = deepcopy(DAMAGE_ANNOTATION_SCHEMA)
     schema["properties"]["damageAnnotations"]["items"]["properties"]["area"]["enum"] = list(areas)
@@ -279,13 +307,14 @@ async def analyze_room_photos(
     inspection_type: str = "interior",
 ) -> RoomAnalysis:
     module = get_inspection_module(inspection_type)
+    photo_count = len(image_paths)
     payload = await asyncio.to_thread(
         _generate_gemini_analysis,
         user_id,
         room_id,
         image_paths,
         analysis_id,
-        module.key,
+        module,
     )
 
     payload["analysisId"] = analysis_id
@@ -293,43 +322,58 @@ async def analyze_room_photos(
     payload["roomId"] = room_id
     payload["inspectionType"] = module.key
     payload["status"] = "completed"
-    payload["photosAnalyzed"] = len(image_paths)
+    payload["photosAnalyzed"] = photo_count
     payload["originalImageUrls"] = []
     payload["annotatedImageUrl"] = None
     payload["annotatedImages"] = []
+    _normalize_photo_labels(payload, photo_count)
     _normalize_detected_issues(payload)
-    # photoIndex picks the finding's photo in the app and report, so it must name a real photo.
     for issue in payload["detectedIssues"]:
-        issue["photoIndex"] = _safe_photo_index(issue.get("photoIndex"), len(image_paths))
-    annotation_payload = await asyncio.to_thread(
-        _generate_gemini_damage_annotations,
-        image_paths,
-        payload,
-        module.key,
-    )
-    _attach_damage_annotations(payload, annotation_payload, image_paths, module.areas)
-    _normalize_annotations(payload, image_paths)
+        _normalize_issue_photos(issue, photo_count)
+        _normalize_report_fields(issue, module)
+
+    # Boxes are only looked for on photos with a reported defect or labeled as defect photos:
+    # most photos just document the house, and a box there would invent a defect.
+    box_photos = sorted(_issue_photo_indexes(payload["detectedIssues"]) | _defect_photo_indexes(payload))
+    for issue in payload["detectedIssues"]:
+        issue["annotations"] = []
+        issue["bbox"] = None
+    if box_photos:
+        annotation_payload = await asyncio.to_thread(
+            _generate_gemini_damage_annotations,
+            image_paths,
+            payload,
+            module,
+            box_photos,
+        )
+        _attach_damage_annotations(payload, annotation_payload, image_paths, module)
+        _normalize_annotations(payload, image_paths)
     missing_issues = _issues_without_annotations(payload)
     if missing_issues:
         focused_annotation_payload = await asyncio.to_thread(
             _generate_gemini_damage_annotations,
             image_paths,
             {"detectedIssues": missing_issues},
-            module.key,
-            sorted({issue["photoIndex"] for issue in missing_issues}),
+            module,
+            sorted(_issue_photo_indexes(missing_issues)),
         )
         _attach_damage_annotations(
             payload,
             focused_annotation_payload,
             image_paths,
-            module.areas,
+            module,
             clear_existing=False,
         )
         _normalize_annotations(payload, image_paths)
 
+    for issue in payload["detectedIssues"]:
+        _order_issue_photos(issue)
     _normalize_recommended_actions(payload)
     _normalize_area_statuses(payload)
     _normalize_risk_summary(payload)
+    _finalize_photo_labels(payload, photo_count)
+    _normalize_description_suggestions(payload, module, photo_count)
+    _attach_issue_circles(payload, image_paths)
     payload["issuesFound"] = len(payload.get("detectedIssues", []))
     return RoomAnalysis(**payload)
 
@@ -339,12 +383,11 @@ def _generate_gemini_analysis(
     room_id: str,
     image_paths: list[Path],
     analysis_id: str,
-    inspection_type: str,
+    module: InspectionModule,
 ) -> dict:
-    module = get_inspection_module(inspection_type)
     client = genai.Client(api_key=settings.gemini_api_key)
     contents = [
-        build_room_analysis_prompt(user_id, room_id, len(image_paths), analysis_id, module.key),
+        build_room_analysis_prompt(module, user_id, room_id, len(image_paths), analysis_id),
         *_analysis_image_contents(image_paths),
     ]
 
@@ -353,7 +396,7 @@ def _generate_gemini_analysis(
         contents=contents,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=_gemini_compatible_schema(_analysis_schema_for(module.areas)),
+            response_schema=_gemini_compatible_schema(_analysis_schema_for(module)),
         ),
     )
 
@@ -363,7 +406,7 @@ def _generate_gemini_analysis(
 def _generate_gemini_damage_annotations(
     image_paths: list[Path],
     payload: dict,
-    inspection_type: str,
+    module: InspectionModule,
     photo_indexes: list[int] | None = None,
 ) -> dict:
     """Asks Gemini for damage boxes on zoomed views of the photos (all of them unless photo_indexes is given).
@@ -383,7 +426,7 @@ def _generate_gemini_damage_annotations(
         )
         batch_annotations = list(
             pool.map(
-                lambda views: _request_damage_annotations(views, payload, inspection_type),
+                lambda views: _request_damage_annotations(views, payload, module),
                 _batch_annotation_views(views_by_photo),
             )
         )
@@ -398,21 +441,20 @@ def _generate_gemini_damage_annotations(
 def _request_damage_annotations(
     annotation_views: list[AnnotationView],
     payload: dict,
-    inspection_type: str,
+    module: InspectionModule,
 ) -> list[dict]:
-    module = get_inspection_module(inspection_type)
     photo_indexes = sorted({view.original_photo_index for view in annotation_views})
     # Only the issues reported on this request's photos; the other photos are in other requests.
     expected_issues = [
         issue
         for issue in payload.get("detectedIssues", [])
-        if issue.get("photoIndex") in photo_indexes
+        if set(_issue_photos(issue)) & set(photo_indexes)
     ]
     contents = [
         build_damage_annotation_prompt(
+            module,
             len(annotation_views),
             _expected_issue_context({"detectedIssues": expected_issues}),
-            module.key,
         ),
         *_gemini_annotation_view_contents(annotation_views),
     ]
@@ -473,7 +515,7 @@ def _expected_issue_context(payload: dict) -> str:
         lines.append(
             "- "
             f"id={issue.get('id')}; "
-            f"original photo={issue.get('photoIndex')}; "
+            f"original photos={','.join(str(index) for index in _issue_photos(issue))}; "
             f"area={issue.get('area')}; "
             f"type={issue.get('issueType')}; "
             f"location={issue.get('location')}; "
@@ -617,7 +659,7 @@ def _attach_damage_annotations(
     payload: dict,
     annotation_payload: dict,
     image_paths: list[Path],
-    inspection_areas: tuple[str, ...],
+    module: InspectionModule,
     clear_existing: bool = True,
 ) -> None:
     if clear_existing:
@@ -626,9 +668,10 @@ def _attach_damage_annotations(
             issue["bbox"] = None
 
     image_sizes = [_image_size(path) for path in image_paths]
-    allowed_areas = set(inspection_areas)
+    allowed_areas = set(module.areas)
+    defect_photos = _defect_photo_indexes(payload)
     fallback_issues: dict[tuple[int, str], dict] = {}
-    # Boxes Gemini tied to an issue that the analysis reported on a different photo.
+    # Boxes Gemini tied to an issue that the analysis didn't report on that photo.
     other_photo_boxes: list[tuple[dict, int, dict]] = []
 
     for annotation in annotation_payload.get("damageAnnotations", []):
@@ -640,33 +683,43 @@ def _attach_damage_annotations(
             continue
 
         photo_index = _safe_photo_index(annotation.get("photoIndex"), len(image_paths))
+        annotation["photoIndex"] = photo_index
         image_size = image_sizes[photo_index] if photo_index < len(image_sizes) else None
         bbox = annotation.get("bbox") or _box_2d_to_bbox(annotation.get("box_2d"), image_size)
         if not bbox:
             continue
 
         target_issue = _find_issue_for_annotation(payload, annotation)
-        if target_issue and target_issue.get("photoIndex", 0) != photo_index:
+        if target_issue and photo_index not in _issue_photos(target_issue):
             other_photo_boxes.append((target_issue, photo_index, bbox))
             continue
         if not target_issue:
+            # Damage the analysis didn't report becomes a new issue only on a photo labeled as a defect
+            # photo; on the photos that just document the house it would be an invented defect.
+            if photo_index not in defect_photos:
+                continue
             target_issue = _fallback_issue_for_annotation(
                 payload,
                 fallback_issues,
                 annotation,
                 photo_index,
+                module,
             )
 
-        target_issue.setdefault("annotations", []).append({"markerNumber": 1, "bbox": bbox})
+        target_issue.setdefault("annotations", []).append(
+            {"markerNumber": 1, "bbox": bbox, "photoIndex": photo_index}
+        )
 
-    # Boxes are drawn on the issue's photo, so a box is only usable on the photo it was found in.
-    # An issue with no box on its own photo moves to the photo where its box was found; an issue
-    # that already has a box ignores boxes from other photos.
+    # Boxes are drawn on the photo they were found on. An issue with no box on any of its own photos
+    # takes the photo where its box was found (the same defect seen in another photo); an issue that
+    # already has a box ignores boxes on photos it wasn't reported on.
     for issue, photo_index, bbox in other_photo_boxes:
-        if issue.get("annotations") and issue.get("photoIndex", 0) != photo_index:
-            continue
-        issue["photoIndex"] = photo_index
-        issue.setdefault("annotations", []).append({"markerNumber": 1, "bbox": bbox})
+        photos = _issue_photos(issue)
+        if photo_index not in photos:
+            if issue.get("annotations"):
+                continue
+            issue["photoIndexes"] = [*photos, photo_index]
+        issue.setdefault("annotations", []).append({"markerNumber": 1, "bbox": bbox, "photoIndex": photo_index})
 
 
 def _issues_without_annotations(payload: dict) -> list[dict]:
@@ -736,7 +789,7 @@ def _find_issue_for_annotation(payload: dict, annotation: dict) -> dict | None:
         issue
         for issue in payload.get("detectedIssues", [])
         if issue.get("area") == area
-        and issue.get("photoIndex", 0) == annotation.get("photoIndex", 0)
+        and annotation.get("photoIndex", 0) in _issue_photos(issue)
     ]
 
     if not candidates:
@@ -759,6 +812,7 @@ def _fallback_issue_for_annotation(
     fallback_issues: dict[tuple[int, str], dict],
     annotation: dict,
     photo_index: int,
+    module: InspectionModule,
 ) -> dict:
     area = annotation["area"]
     key = (photo_index, area)
@@ -783,9 +837,11 @@ def _fallback_issue_for_annotation(
         "description": annotation.get("evidence") or f"Visible {issue_type.lower()} detected.",
         "details": annotation.get("evidence") or f"Visible {issue_type.lower()} detected.",
         "recommendation": _default_recommendation(area),
+        "photoIndexes": [photo_index],
         "bbox": None,
         "annotations": [],
     }
+    _normalize_report_fields(issue, module)
     payload.setdefault("detectedIssues", []).append(issue)
     _append_fallback_recommendation(payload, issue)
     fallback_issues[key] = issue
@@ -884,15 +940,21 @@ def _normalize_annotations(payload: dict, image_paths: list[Path]) -> None:
         if not annotations and issue.get("bbox"):
             annotations = [{"markerNumber": 1, "bbox": issue["bbox"]}]
 
-        photo_index = issue.get("photoIndex", 0)
-        image_size = image_sizes[photo_index] if photo_index < len(image_sizes) else None
-        annotations = _clean_annotations(annotations, image_size, issue.get("area", ""))
+        # Each box is cleaned against its own photo.
+        by_photo: dict[int, list[dict]] = {}
+        for annotation in annotations:
+            photo_index = annotation.get("photoIndex")
+            if photo_index is None:
+                photo_index = issue.get("photoIndex", 0)
+            by_photo.setdefault(photo_index, []).append(annotation)
 
-        issue["annotations"] = annotations
-        if annotations:
-            issue["bbox"] = annotations[0]["bbox"]
-        else:
-            issue["bbox"] = None
+        cleaned = []
+        for photo_index, photo_annotations in by_photo.items():
+            image_size = image_sizes[photo_index] if photo_index < len(image_sizes) else None
+            for annotation in _clean_annotations(photo_annotations, image_size, issue.get("area", "")):
+                cleaned.append({**annotation, "photoIndex": photo_index})
+
+        issue["annotations"] = cleaned
         issue.setdefault("location", f"Detected near {issue.get('area', 'room area')}")
         issue.setdefault("details", issue.get("description", "Visible damage detected."))
         normalized_issues.append(issue)
@@ -905,13 +967,18 @@ def _normalize_annotations(payload: dict, image_paths: list[Path]) -> None:
         for annotation in issue.get("annotations", []):
             annotation["markerNumber"] = marker_number
             marker_number += 1
-
-        if issue.get("annotations"):
-            issue["bbox"] = issue["annotations"][0]["bbox"]
-        else:
-            issue["bbox"] = None
+        _set_legacy_bbox(issue)
 
     payload["detectedIssues"] = normalized_issues
+
+
+def _set_legacy_bbox(issue: dict) -> None:
+    """bbox: the first box on the issue's main photo (older clients read only this)."""
+    main_photo = issue.get("photoIndex", 0)
+    issue["bbox"] = next(
+        (annotation["bbox"] for annotation in issue.get("annotations", []) if annotation.get("photoIndex") == main_photo),
+        None,
+    )
 
 
 def _normalize_detected_issues(payload: dict) -> None:
@@ -1174,8 +1241,8 @@ def _remove_cross_issue_overlaps(issues: list[dict]) -> list[dict]:
 
     candidates = []
     for issue_index, issue in enumerate(issues):
-        photo_index = issue.get("photoIndex", 0)
         for annotation_index, annotation in enumerate(issue.get("annotations", [])):
+            photo_index = annotation.get("photoIndex", issue.get("photoIndex", 0))
             candidates.append(
                 {
                     "issue_index": issue_index,
@@ -1205,7 +1272,6 @@ def _remove_cross_issue_overlaps(issues: list[dict]) -> list[dict]:
                 annotations.append(annotation)
 
         issue["annotations"] = annotations
-        issue["bbox"] = annotations[0]["bbox"] if annotations else None
 
     return issues
 
@@ -1334,12 +1400,12 @@ def _is_oversized_bbox(bbox: dict, image_width: int, image_height: int, area: st
     touches_left_or_right = bbox["x"] <= 2 or bbox["x"] + bbox["width"] >= image_width - 2
     touches_top_or_bottom = bbox["y"] <= 2 or bbox["y"] + bbox["height"] >= image_height - 2
 
-    if area in {"Ceiling", "Shingles/tiles", "Sagging/leaks"}:
+    if area in BROAD_SURFACE_AREAS:
         max_area_ratio = 0.32
         max_width_ratio = 0.9
         max_height_ratio = 0.75 if area != "Ceiling" else 0.55
         edge_area_ratio = 0.18
-    elif area in {"Walls", "Foundation", "Siding/walls", "Exterior cracks/moisture"}:
+    elif area in WALL_LIKE_AREAS:
         max_area_ratio = 0.26
         max_width_ratio = 0.72
         max_height_ratio = 0.58
@@ -1349,32 +1415,18 @@ def _is_oversized_bbox(bbox: dict, image_width: int, image_height: int, area: st
         max_width_ratio = 0.65
         max_height_ratio = 0.5
         edge_area_ratio = 0.09
-    elif area in {"Windows", "Doors/windows"}:
+    elif area in OPENING_AREAS:
         max_area_ratio = 0.16
         max_width_ratio = 0.46
         max_height_ratio = 0.82
         edge_area_ratio = 0.08
-    elif area in {
-        "Outdoor unit",
-        "Indoor unit",
-        "Ducting",
-        "Thermostat/wiring",
-        "Visible leaks/rust/damage",
-        "Tank condition",
-        "Pipe connections",
-        "Pressure relief valve",
-        "Rust/corrosion",
-        "Leakage/drain pan/venting",
-        "Flashing",
-        "Gutters",
-        "Chimney/vents",
-        "Drainage/gutters",
-    }:
+    elif area in COMPONENT_AREAS:
         max_area_ratio = 0.28
         max_width_ratio = 0.8
         max_height_ratio = 0.8
         edge_area_ratio = 0.16
     else:
+        # Small parts such as outlets and switches.
         max_area_ratio = 0.06
         max_width_ratio = 0.35
         max_height_ratio = 0.35
@@ -1466,3 +1518,177 @@ def _analysis_image_contents(image_paths: list[Path]) -> list[str | types.Part]:
 def _photo_jpeg_bytes(path: Path, max_edge: int) -> bytes:
     with Image.open(path) as image:
         return _encode_jpeg(image.convert("RGB"), max_edge)
+
+
+# ---------------------------------------------------------------- report fields, photo labels, circles
+
+
+def _issue_photos(issue: dict) -> list[int]:
+    """All photos of an issue, main photo first."""
+    photos = issue.get("photoIndexes") or []
+    return photos if photos else [issue.get("photoIndex", 0)]
+
+
+def _issue_photo_indexes(issues: list[dict]) -> set[int]:
+    return {photo for issue in issues for photo in _issue_photos(issue)}
+
+
+def _defect_photo_indexes(payload: dict) -> set[int]:
+    return {label["photoIndex"] for label in payload.get("photoLabels", []) if label.get("kind") == "defect"}
+
+
+def _clean_text(value: object, max_length: int = MAX_TEXT_LENGTH) -> str:
+    return " ".join(str(value).split())[:max_length] if isinstance(value, str) else ""
+
+
+def _normalize_issue_photos(issue: dict, photo_count: int) -> None:
+    """photoIndexes: valid, unique, main photo first; photoIndex is the main photo."""
+    photos = []
+    candidates = issue.get("photoIndexes") if isinstance(issue.get("photoIndexes"), list) else []
+    if not candidates or issue.get("photoIndex") not in candidates:
+        candidates = [issue.get("photoIndex", 0), *candidates]
+    for value in candidates:
+        photo = _safe_photo_index(value, photo_count)
+        if photo not in photos:
+            photos.append(photo)
+    issue["photoIndexes"] = photos
+    issue["photoIndex"] = photos[0]
+
+
+def _order_issue_photos(issue: dict) -> None:
+    """Puts the photos that have boxes first, so the main photo shows the defect marked."""
+    boxed = {annotation.get("photoIndex") for annotation in issue.get("annotations", [])}
+    photos = _issue_photos(issue)
+    issue["photoIndexes"] = [photo for photo in photos if photo in boxed] + [
+        photo for photo in photos if photo not in boxed
+    ]
+    issue["photoIndex"] = issue["photoIndexes"][0]
+    _set_legacy_bbox(issue)
+
+
+def _option(value: object, options: tuple[str, ...]) -> str | None:
+    text = _clean_text(value, 100).lower()
+    return next((option for option in options if option.lower() == text), None)
+
+
+def _normalize_report_fields(issue: dict, module: InspectionModule) -> None:
+    category = _clean_text(issue.get("category"), 100).upper()
+    allowed_categories = {*module.report_categories, GENERAL_CATEGORY}
+    issue["category"] = category if category in allowed_categories else GENERAL_CATEGORY
+    issue["subcategory"] = _clean_text(issue.get("subcategory"), 100) or GENERAL_SUBCATEGORY
+    issue["conditionLabel"] = _clean_text(issue.get("conditionLabel"), 60) or None
+    issue["trade"] = _clean_text(issue.get("trade"), 60) or None
+    issue["task"] = _option(issue.get("task"), TASK_OPTIONS)
+    issue["time"] = _option(issue.get("time"), TIME_OPTIONS)
+    issue["cost"] = _option(issue.get("cost"), COST_OPTIONS)
+    summary = issue.get("summarySuggested")
+    issue["summarySuggested"] = (
+        summary
+        if isinstance(summary, bool)
+        else issue.get("riskLevel") in {"Medium Risk", "High Risk", "Critical Risk"}
+    )
+    report_text = _clean_text(issue.get("reportText"))
+    if not report_text:
+        report_text = " ".join(
+            _as_sentence(issue.get(key)) for key in ("details", "recommendation") if _as_sentence(issue.get(key))
+        )
+    report_text = report_text or _as_sentence(issue.get("issueType")) or "Defect observed."
+    issue["reportText"] = report_text[0].upper() + report_text[1:]
+
+
+def _as_sentence(value: object) -> str:
+    text = _clean_text(value)
+    if not text:
+        return ""
+    return text if text[-1] in ".!?" else f"{text}."
+
+
+def _normalize_photo_labels(payload: dict, photo_count: int) -> None:
+    """One label per photo, in photo order; photos the model left out count as description photos."""
+    labels: dict[int, dict] = {}
+    for label in payload.get("photoLabels") or []:
+        if not isinstance(label, dict):
+            continue
+        try:
+            photo = int(label.get("photoIndex"))
+        except (TypeError, ValueError):
+            continue
+        if not 0 <= photo < photo_count or photo in labels:
+            continue
+        kind = label.get("kind") if label.get("kind") in PHOTO_KINDS else "description"
+        labels[photo] = {"photoIndex": photo, "kind": kind, "caption": _clean_text(label.get("caption"), 120)}
+    payload["photoLabels"] = [
+        labels.get(photo, {"photoIndex": photo, "kind": "description", "caption": ""})
+        for photo in range(photo_count)
+    ]
+
+
+def _finalize_photo_labels(payload: dict, photo_count: int) -> None:
+    """A photo is a defect photo exactly when one of the reported (not "Safe") issues is on it."""
+    defect_photos = _issue_photo_indexes(
+        [issue for issue in payload.get("detectedIssues", []) if issue.get("riskLevel") != "Safe"]
+    )
+    for label in payload["photoLabels"]:
+        label["kind"] = "defect" if label["photoIndex"] in defect_photos else "description"
+
+
+def _normalize_description_suggestions(payload: dict, module: InspectionModule, photo_count: int) -> None:
+    """Known fields only, valid photos, and one entry per field and value (their photos merged)."""
+    fields = {field.name.lower(): field.name for field in module.description_fields}
+    merged: dict[tuple[str, str], dict] = {}
+    for item in payload.pop("descriptions", None) or []:
+        if not isinstance(item, dict):
+            continue
+        field = fields.get(_clean_text(item.get("field"), 200).rstrip(":").lower())
+        value = _clean_text(item.get("value"), 200)
+        if not field or not value:
+            continue
+        photos = []
+        for photo in item.get("photoIndexes") or []:
+            try:
+                photo = int(photo)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= photo < photo_count and photo not in photos:
+                photos.append(photo)
+        key = (field, value.lower())
+        if key in merged:
+            merged[key]["photoIndexes"] += [photo for photo in photos if photo not in merged[key]["photoIndexes"]]
+            continue
+        confidence = item.get("confidence")
+        merged[key] = {
+            "field": field,
+            "value": value,
+            "photoIndexes": photos,
+            "confidence": _clamp_confidence(confidence) if confidence is not None else None,
+        }
+    payload["descriptionSuggestions"] = list(merged.values())
+
+
+def _attach_issue_circles(payload: dict, image_paths: list[Path]) -> None:
+    """issue["photos"]: each photo of the issue with red circles around its boxes (fractions of the photo)."""
+    image_sizes = [_image_size(path) for path in image_paths]
+    for issue in payload.get("detectedIssues", []):
+        photos = []
+        for photo in _issue_photos(issue):
+            size = image_sizes[photo] if photo < len(image_sizes) else None
+            circles = [
+                _circle_for_bbox(annotation["bbox"], size)
+                for annotation in issue.get("annotations", [])
+                if annotation.get("photoIndex") == photo and size
+            ]
+            photos.append({"photoIndex": photo, "circles": circles[:MAX_CIRCLES_PER_PHOTO], "circledImageUrl": None})
+        issue["photos"] = photos
+
+
+def _circle_for_bbox(bbox: dict, image_size: tuple[int, int]) -> dict:
+    width, height = image_size
+    min_radius = MIN_CIRCLE_RADIUS * min(width, height)
+    rx = max(bbox["width"] / 2 * CIRCLE_PADDING, min_radius)
+    ry = max(bbox["height"] / 2 * CIRCLE_PADDING, min_radius)
+    return {
+        "cx": round(min(max((bbox["x"] + bbox["width"] / 2) / width, 0), 1), 4),
+        "cy": round(min(max((bbox["y"] + bbox["height"] / 2) / height, 0), 1), 4),
+        "rx": round(min(rx / width, 1), 4),
+        "ry": round(min(ry / height, 1), 4),
+    }

@@ -1,36 +1,41 @@
+import asyncio
 from datetime import date
 from enum import StrEnum
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from PIL import Image
+from pydantic import TypeAdapter, ValidationError
 
 from service.app.config import settings
 from service.app.db import get_room_analysis, save_room_analysis, save_room_confirmation
-from service.app.inspection_modules import get_inspection_module
+from service.app.inspection_modules import INSPECTION_TYPE_NAMES, get_inspection_module
 from service.app.schemas import (
+    MAX_CIRCLES_PER_PHOTO,
+    Circle,
     ConfirmAnalysisRequest,
     ConfirmAnalysisResponse,
     RoomAnalysis,
     RoomAnalysisResponse,
 )
-from service.app.services.annotation import create_annotated_images
+from service.app.services.annotation import create_annotated_images, create_circled_images, draw_circles
 from service.app.services.gemini_room_analyzer import analyze_room_photos
-from service.app.services.s3_storage import upload_annotated_images
-from service.app.services.storage import save_uploads
+from service.app.services.s3_storage import analysis_image_key, upload_images
+from service.app.services.storage import ALLOWED_CONTENT_TYPES, load_working_image, save_uploads
 
 
 app = FastAPI(title=settings.app_name)
 
 
-class InspectionType(StrEnum):
-    interior = "interior"
-    exterior = "exterior"
-    roof = "roof"
-    hvac = "hvac"
-    water_heater = "water_heater"
+# Every module name and alias ("roof" is the older name of "roofing").
+InspectionType = StrEnum("InspectionType", {name: name for name in INSPECTION_TYPE_NAMES})
+
+CIRCLES_ADAPTER = TypeAdapter(list[Circle])
 
 app.add_middleware(
     CORSMiddleware,
@@ -76,7 +81,6 @@ async def _analyze_inspection(
     with TemporaryDirectory(prefix="room-inspection-") as temp_dir:
         analysis_dir = Path(temp_dir) / "analysis"
         original_paths = await save_uploads(photos, analysis_dir / "originals")
-        annotated_dir = analysis_dir / "annotated"
 
         ai_result = await analyze_room_photos(
             user_id,
@@ -85,18 +89,41 @@ async def _analyze_inspection(
             analysis_id,
             module.key,
         )
-        annotated_paths = create_annotated_images(
-            original_paths=original_paths,
-            issues=ai_result.detectedIssues,
-            output_dir=annotated_dir,
-            filename_prefix=f"{room_id}_{analysis_id}",
+        # Numbered boxes on every photo (the app's analysis screen), and each issue's photos with
+        # only its own red circles (the report).
+        annotated_paths = await asyncio.to_thread(
+            create_annotated_images,
+            original_paths,
+            ai_result.detectedIssues,
+            analysis_dir / "annotated",
+            f"{room_id}_{analysis_id}",
         )
-        annotated_urls = await upload_annotated_images(
-            annotated_paths,
-            user_id,
-            room_id,
-            analysis_id,
+        circled_images = await asyncio.to_thread(
+            create_circled_images,
+            original_paths,
+            ai_result.detectedIssues,
+            analysis_dir / "circled",
         )
+        uploads = [
+            (path, analysis_image_key(user_id, room_id, analysis_id, f"annotated/photo-{index + 1}.jpg"))
+            for index, path in enumerate(annotated_paths)
+        ] + [
+            (
+                image.path,
+                analysis_image_key(
+                    user_id,
+                    room_id,
+                    analysis_id,
+                    f"circled/issue-{image.issue_index + 1}-photo-{image.photo_index + 1}.jpg",
+                ),
+            )
+            for image in circled_images
+        ]
+        urls = await upload_images(uploads)
+
+    annotated_urls = urls[: len(annotated_paths)]
+    for image, url in zip(circled_images, urls[len(annotated_paths):]):
+        ai_result.detectedIssues[image.issue_index].photos[image.slot].circledImageUrl = url
 
     analysis_data = ai_result.model_dump()
     analysis_data.update(
@@ -132,7 +159,8 @@ async def inspection_analysis(
     analysis = await get_room_analysis(user_id, room_id)
     if not analysis:
         raise HTTPException(status_code=404, detail="No analysis found for this inspection.")
-    if analysis.get("inspectionType", "interior") != module.key:
+    # Older analyses were saved under a module's old name ("roof").
+    if analysis.get("inspectionType", "interior") not in module.names:
         raise HTTPException(status_code=404, detail="No analysis found for this inspection type.")
     return RoomAnalysis(**analysis)
 
@@ -156,6 +184,39 @@ async def confirm_inspection_analysis(
     return ConfirmAnalysisResponse(userId=user_id, roomId=room_id, status="saved")
 
 
+@app.post("/api/annotations/circles", response_class=Response)
+async def draw_photo_circles(
+    photo: UploadFile = File(...),
+    circles: str = Form(..., description='JSON list of {"cx", "cy", "rx", "ry"}, fractions of the upright photo.'),
+) -> Response:
+    """Draws red circles on a photo (the inspector moved or resized them) and returns the JPG.
+
+    The photo is made upright and shrunk the same way as for analysis, so circle positions mean the
+    same thing here as in the analysis results. Nothing is stored.
+    """
+    try:
+        parsed = CIRCLES_ADAPTER.validate_json(circles)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid circles: {exc.errors()[0]['msg']}") from exc
+    if len(parsed) > MAX_CIRCLES_PER_PHOTO:
+        raise HTTPException(status_code=422, detail=f"At most {MAX_CIRCLES_PER_PHOTO} circles per photo.")
+    if photo.content_type not in ALLOWED_CONTENT_TYPES:
+        raise HTTPException(status_code=400, detail=f"{photo.filename} must be a JPG, PNG, or WEBP image.")
+
+    contents = await photo.read()
+    try:
+        image = await asyncio.to_thread(load_working_image, contents)
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise HTTPException(status_code=400, detail=f"{photo.filename} could not be read as an image.") from exc
+
+    def render() -> bytes:
+        buffer = BytesIO()
+        draw_circles(image, parsed).save(buffer, format="JPEG", quality=90, optimize=True)
+        return buffer.getvalue()
+
+    return Response(content=await asyncio.to_thread(render), media_type="image/jpeg")
+
+
 def _build_report_preview(analysis: dict) -> dict:
     findings = []
     original_urls = analysis["originalImageUrls"]
@@ -163,7 +224,12 @@ def _build_report_preview(analysis: dict) -> dict:
 
     for issue in analysis["detectedIssues"]:
         photo_index = issue["photoIndex"]
-        annotations = issue.get("annotations", [])
+        # The preview shows the issue's main photo, so only the numbers drawn on that photo.
+        annotations = [
+            item
+            for item in issue.get("annotations", [])
+            if item.get("photoIndex") in (None, photo_index)
+        ]
         findings.append(
             {
                 "id": issue["id"],

@@ -1,7 +1,11 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from service.app.config import settings
+
+
+UPLOAD_WORKERS = 8
 
 
 def _client():
@@ -15,41 +19,32 @@ def _client():
     )
 
 
-async def upload_annotated_images(
-    paths: list[Path],
-    user_id: str,
-    room_id: str,
-    analysis_id: str,
-) -> list[str]:
-    return await asyncio.to_thread(
-        _upload_annotated_images,
-        paths,
-        user_id,
-        room_id,
-        analysis_id,
-    )
+def analysis_image_key(user_id: str, room_id: str, analysis_id: str, name: str) -> str:
+    return f"users/{user_id}/rooms/{room_id}/{analysis_id}/{name}"
 
 
-def _upload_annotated_images(
-    paths: list[Path],
-    user_id: str,
-    room_id: str,
-    analysis_id: str,
-) -> list[str]:
+async def upload_images(items: list[tuple[Path, str]]) -> list[str]:
+    """Uploads JPGs as (local path, S3 key) pairs, several at a time. Returns their URLs in the same order."""
+    if not items:
+        return []
+    return await asyncio.to_thread(_upload_images, items)
+
+
+def _upload_images(items: list[tuple[Path, str]]) -> list[str]:
     client = _client()
-    urls = []
 
-    for index, path in enumerate(paths, start=1):
-        key = f"users/{user_id}/rooms/{room_id}/{analysis_id}/annotated/photo-{index}.jpg"
+    def upload(item: tuple[Path, str]) -> str:
+        path, key = item
         client.upload_file(
             str(path),
             settings.aws_s3_bucket_name,
             key,
             ExtraArgs={"ContentType": "image/jpeg"},
         )
-        urls.append(_s3_url(key))
+        return _s3_url(key)
 
-    return urls
+    with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
+        return list(pool.map(upload, items))
 
 
 def _s3_url(key: str) -> str:

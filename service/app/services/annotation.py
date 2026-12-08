@@ -1,11 +1,17 @@
+from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from service.app.schemas import BoundingBox, DetectedIssue
+from service.app.schemas import AnnotationRegion, BoundingBox, Circle, DetectedIssue
 
 
+# Numbered dashed boxes: the app's room analysis screen.
 ANNOTATION_COLOR = "#DC2626"
+# Plain red circles: the inspector's report.
+CIRCLE_COLOR = (220, 0, 0)
+# Line width as a share of the photo's shorter side.
+CIRCLE_LINE_WIDTH = 0.006
 
 
 def create_annotated_images(
@@ -14,13 +20,15 @@ def create_annotated_images(
     output_dir: Path,
     filename_prefix: str = "annotated",
 ) -> list[Path]:
+    """One JPG per photo with every issue's numbered boxes on it (the app's room analysis screen)."""
     output_dir.mkdir(parents=True, exist_ok=True)
     annotated_paths: list[Path] = []
 
-    issues_by_photo: dict[int, list[DetectedIssue]] = {}
+    boxes_by_photo: dict[int, list[AnnotationRegion]] = {}
     for issue in issues:
-        if issue.annotations or issue.bbox:
-            issues_by_photo.setdefault(issue.photoIndex, []).append(issue)
+        for annotation in issue.annotations:
+            photo_index = annotation.photoIndex if annotation.photoIndex is not None else issue.photoIndex
+            boxes_by_photo.setdefault(photo_index, []).append(annotation)
 
     for index, original_path in enumerate(original_paths):
         output_path = output_dir / f"{filename_prefix}_photo-{index + 1}.jpg"
@@ -29,8 +37,8 @@ def create_annotated_images(
             draw = ImageDraw.Draw(canvas)
             marker_font = _load_font(16)
 
-            for marker_number, issue in enumerate(issues_by_photo.get(index, []), start=1):
-                _draw_issue(draw, issue, marker_number, marker_font)
+            for annotation in boxes_by_photo.get(index, []):
+                _draw_box_with_marker(draw, annotation.bbox, annotation.markerNumber, marker_font)
 
             canvas.save(output_path, format="JPEG", quality=92, optimize=True)
         annotated_paths.append(output_path)
@@ -38,21 +46,53 @@ def create_annotated_images(
     return annotated_paths
 
 
-def _draw_issue(
-    draw: ImageDraw.ImageDraw,
-    issue: DetectedIssue,
-    marker_number: int,
-    marker_font: ImageFont.ImageFont,
-) -> None:
-    if issue.annotations:
-        for annotation in issue.annotations:
-            _draw_box_with_marker(draw, annotation.bbox, annotation.markerNumber, marker_font)
-        return
+@dataclass(frozen=True)
+class CircledImage:
+    issue_index: int
+    # Position in the issue's photos list.
+    slot: int
+    photo_index: int
+    path: Path
 
-    if not issue.bbox:
-        return
 
-    _draw_box_with_marker(draw, issue.bbox, marker_number, marker_font)
+def create_circled_images(
+    original_paths: list[Path],
+    issues: list[DetectedIssue],
+    output_dir: Path,
+) -> list[CircledImage]:
+    """For the report: each issue photo that has circles, with only that issue's red circles drawn."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    images: list[CircledImage] = []
+
+    for issue_index, issue in enumerate(issues):
+        for slot, photo in enumerate(issue.photos):
+            if not photo.circles or photo.photoIndex >= len(original_paths):
+                continue
+            output_path = output_dir / f"issue-{issue_index + 1}-photo-{photo.photoIndex + 1}.jpg"
+            with Image.open(original_paths[photo.photoIndex]) as image:
+                draw_circles(image, photo.circles).save(output_path, format="JPEG", quality=90, optimize=True)
+            images.append(CircledImage(issue_index, slot, photo.photoIndex, output_path))
+
+    return images
+
+
+def draw_circles(image: Image.Image, circles: list[Circle]) -> Image.Image:
+    """Plain red circles, as in the inspector's report. Drawn at 2x and scaled down for smooth edges."""
+    canvas = image.convert("RGB")
+    width, height = canvas.size
+    scale = 2
+    mask = Image.new("L", (width * scale, height * scale), 0)
+    draw = ImageDraw.Draw(mask)
+    line_width = max(3, round(min(width, height) * CIRCLE_LINE_WIDTH)) * scale
+
+    for circle in circles:
+        cx, cy = circle.cx * width * scale, circle.cy * height * scale
+        rx, ry = circle.rx * width * scale, circle.ry * height * scale
+        draw.ellipse((cx - rx, cy - ry, cx + rx, cy + ry), outline=255, width=line_width)
+
+    mask = mask.resize((width, height), Image.Resampling.LANCZOS)
+    canvas.paste(Image.new("RGB", (width, height), CIRCLE_COLOR), (0, 0), mask)
+    return canvas
 
 
 def _draw_box_with_marker(

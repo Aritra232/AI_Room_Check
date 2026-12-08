@@ -18,6 +18,43 @@ class BoundingBox(BaseModel):
 class AnnotationRegion(BaseModel):
     markerNumber: int = Field(ge=1)
     bbox: BoundingBox
+    # The photo this box is on. Older analyses left it out: the box is then on the issue's photoIndex.
+    photoIndex: int | None = Field(default=None, ge=0)
+
+
+class Circle(BaseModel):
+    """A red circle (ellipse) on a photo, as fractions of the upright photo's width (cx, rx) and height (cy, ry)."""
+
+    cx: float = Field(ge=0, le=1)
+    cy: float = Field(ge=0, le=1)
+    rx: float = Field(gt=0, le=1)
+    ry: float = Field(gt=0, le=1)
+
+
+MAX_CIRCLES_PER_PHOTO = 20
+
+
+class IssuePhoto(BaseModel):
+    """One photo of an issue, with the circles around the defect and that photo with the circles drawn."""
+
+    photoIndex: int = Field(ge=0)
+    circles: list[Circle] = Field(default_factory=list)
+    circledImageUrl: str | None = None
+
+
+class PhotoLabel(BaseModel):
+    photoIndex: int = Field(ge=0)
+    kind: Literal["description", "defect"]
+    caption: str = ""
+
+
+class DescriptionSuggestion(BaseModel):
+    """A Description line read from the photos ("Sloped roofing material: Asphalt shingles"), for the inspector to confirm."""
+
+    field: str
+    value: str
+    photoIndexes: list[int] = Field(default_factory=list)
+    confidence: int | None = Field(default=None, ge=0, le=100)
 
 
 class AreaResult(BaseModel):
@@ -39,6 +76,19 @@ class DetectedIssue(BaseModel):
     description: str
     details: str
     recommendation: str
+    # All photos that show this defect, main photo first (photoIndex is the first one).
+    photoIndexes: list[int] = Field(default_factory=list)
+    # The inspector's report: heading, condition, text in his style, who fixes it, Task / Time / Cost.
+    category: str | None = None
+    subcategory: str | None = None
+    conditionLabel: str | None = None
+    reportText: str | None = None
+    trade: str | None = None
+    task: str | None = None
+    time: str | None = None
+    cost: str | None = None
+    summarySuggested: bool | None = None
+    photos: list[IssuePhoto] = Field(default_factory=list)
     bbox: BoundingBox | None = None
     annotations: list[AnnotationRegion] = Field(default_factory=list)
 
@@ -54,6 +104,19 @@ class PublicDetectedIssue(BaseModel):
     description: str
     details: str
     recommendation: str
+    # All photos that show this defect, main photo first (photoIndex is the first one).
+    photoIndexes: list[int] = Field(default_factory=list)
+    # The inspector's report: heading, condition, text in his style, who fixes it, Task / Time / Cost.
+    category: str | None = None
+    subcategory: str | None = None
+    conditionLabel: str | None = None
+    reportText: str | None = None
+    trade: str | None = None
+    task: str | None = None
+    time: str | None = None
+    cost: str | None = None
+    summarySuggested: bool | None = None
+    photos: list[IssuePhoto] = Field(default_factory=list)
 
 
 class ReportFinding(BaseModel):
@@ -125,6 +188,8 @@ class RoomAnalysis(BaseModel):
     recommendedActions: list[RecommendedAction]
     detectedIssues: list[DetectedIssue]
     areas: list[AreaResult]
+    photoLabels: list[PhotoLabel] = Field(default_factory=list)
+    descriptionSuggestions: list[DescriptionSuggestion] = Field(default_factory=list)
     reportPreview: ReportPreview | None = None
 
 
@@ -147,6 +212,8 @@ class RoomAnalysisResponse(BaseModel):
     recommendedActions: list[RecommendedAction]
     detectedIssues: list[PublicDetectedIssue]
     areas: list[AreaResult]
+    photoLabels: list[PhotoLabel] = Field(default_factory=list)
+    descriptionSuggestions: list[DescriptionSuggestion] = Field(default_factory=list)
     reportPreview: ReportPreview | None = None
 
 
