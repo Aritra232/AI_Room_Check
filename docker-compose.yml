@@ -1,0 +1,11 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: room-ai-api
+    env_file:
+      - .env
+    ports:
+      - "7421:8000"
+    restart: unless-stopped
