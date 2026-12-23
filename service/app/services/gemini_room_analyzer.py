@@ -397,6 +397,22 @@ async def analyze_room_photos(
     return RoomAnalysis(**payload)
 
 
+def _gemini_client() -> genai.Client:
+    """A Gemini client that gives up on a hung request and retries the errors a busy model returns
+    (408, 429, 500, 502, 503, 504) with backoff, instead of failing the whole analysis on the first one."""
+    return genai.Client(
+        api_key=settings.gemini_api_key,
+        http_options=types.HttpOptions(
+            timeout=settings.gemini_request_timeout_seconds * 1000,
+            retry_options=types.HttpRetryOptions(
+                attempts=max(1, settings.gemini_retry_attempts),
+                initial_delay=2.0,
+                max_delay=20.0,
+            ),
+        ),
+    )
+
+
 def _generate_gemini_analysis(
     user_id: str,
     room_id: str,
@@ -404,7 +420,7 @@ def _generate_gemini_analysis(
     analysis_id: str,
     module: InspectionModule,
 ) -> dict:
-    client = genai.Client(api_key=settings.gemini_api_key)
+    client = _gemini_client()
     contents = [
         build_room_analysis_prompt(module, user_id, room_id, len(image_paths), analysis_id),
         *_analysis_image_contents(image_paths),
@@ -488,7 +504,7 @@ def _request_damage_annotations(
     ]
 
     try:
-        client = genai.Client(api_key=settings.gemini_api_key)
+        client = _gemini_client()
         response = client.models.generate_content(
             model=settings.gemini_model,
             contents=contents,

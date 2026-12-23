@@ -18,6 +18,10 @@ class Settings(BaseSettings):
     # Damage-box requests for a large upload are split into batches that run in parallel.
     # Lower this if Gemini starts returning 429 (rate limit) errors.
     gemini_max_parallel_requests: int = 6
+    # One Gemini request may take this long before it is given up (30 photos on a Pro model take minutes).
+    gemini_request_timeout_seconds: int = 300
+    # Tries per Gemini request: a busy model answers 429/500/503 now and then, and a retry usually works.
+    gemini_retry_attempts: int = 3
     database_url: str
     database_name: str
     aws_access_key_id: str
